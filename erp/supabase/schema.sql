@@ -470,11 +470,15 @@ create constraint trigger journal_lines_balanced
 -- Finance phase 2: suppliers, purchase invoices (bills), supplier credit notes, payment vouchers
 -- -------------------------------------------------------------------------------------
 
+-- Allowed kinds and sources of journal entries: one complete list for every version, so running this file
+-- over an existing database never rejects entries that a later part of the ERP already created.
 alter table public.journals drop constraint if exists journals_kind_check;
 alter table public.journals add constraint journals_kind_check check (kind in ('journal', 'adjustment', 'accrual', 'prepayment', 'opening',
-  'invoice', 'payment', 'reversal', 'bank_receipt', 'bank_payment', 'transfer', 'bill', 'supplier_credit', 'supplier_payment', 'vat_settlement'));
+  'invoice', 'payment', 'reversal', 'bank_receipt', 'bank_payment', 'transfer', 'bill', 'supplier_credit', 'supplier_payment', 'vat_settlement',
+  'credit_note', 'receipt', 'petty_cash'));
 alter table public.journals drop constraint if exists journals_source_type_check;
-alter table public.journals add constraint journals_source_type_check check (source_type in ('invoice', 'payment', 'bill', 'supplier_payment'));
+alter table public.journals add constraint journals_source_type_check check (source_type in ('invoice', 'payment', 'bill', 'supplier_payment',
+  'credit_note', 'receipt', 'petty_cash', 'schedule'));
 
 create table if not exists public.suppliers (
   id                         bigint generated always as identity primary key,
@@ -570,13 +574,6 @@ create index if not exists bill_allocations_bill_idx on public.bill_allocations 
 -- bank statement import and reconciliation, petty cash
 -- -------------------------------------------------------------------------------------
 
-alter table public.journals drop constraint if exists journals_kind_check;
-alter table public.journals add constraint journals_kind_check check (kind in ('journal', 'adjustment', 'accrual', 'prepayment', 'opening',
-  'invoice', 'payment', 'reversal', 'bank_receipt', 'bank_payment', 'transfer', 'bill', 'supplier_credit', 'supplier_payment', 'vat_settlement',
-  'credit_note', 'receipt', 'petty_cash'));
-alter table public.journals drop constraint if exists journals_source_type_check;
-alter table public.journals add constraint journals_source_type_check check (source_type in ('invoice', 'payment', 'bill', 'supplier_payment',
-  'credit_note', 'receipt', 'petty_cash'));
 
 -- Tax credit notes to customers, always against one of our tax invoices. Customer and company details are
 -- copied in when saved, like invoices. amount_applied: how much has been set against invoices.
@@ -734,9 +731,6 @@ create index if not exists petty_cash_expenses_date_idx on public.petty_cash_exp
 -- accruals and prepayments schedules
 -- -------------------------------------------------------------------------------------
 
-alter table public.journals drop constraint if exists journals_source_type_check;
-alter table public.journals add constraint journals_source_type_check check (source_type in ('invoice', 'payment', 'bill', 'supplier_payment',
-  'credit_note', 'receipt', 'petty_cash', 'schedule'));
 
 create table if not exists public.departments (
   id         bigint generated always as identity primary key,
