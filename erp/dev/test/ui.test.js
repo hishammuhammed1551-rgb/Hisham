@@ -1062,3 +1062,103 @@ test('finance phase 4: cash flow, profitability, detailed trial balance, Excel e
 
   assert.deepEqual(errors, []);
 });
+
+test('CRM: lead, opportunity, quotation with a fee revision, work confirmation, pipeline, follow-ups, lost lead, reports', { skip: !playwright }, async () => {
+  const errors = [];
+  const admin = await newPage(errors);
+  await admin.context().route('https://mail.google.com/**', route => route.fulfill({ contentType: 'text/html', body: 'gmail' }));
+  await signIn(admin, 'admin@lowcaps.test');
+
+  // A new enquiry
+  await admin.goto(base + '#/crm');
+  await admin.waitForSelector('h1:text("CRM")');
+  await admin.click('button:text("+ New lead")');
+  await admin.fill('dialog [name=name]', 'Al Noor Trading');
+  await admin.fill('dialog [name=source]', 'Website');
+  await admin.fill('dialog [name=contact_name]', 'Omar Khalid');
+  await admin.fill('dialog [name=email]', 'omar@alnoor.ae');
+  await admin.fill('dialog [name=opportunity_title]', 'Clearance of 2 x 40ft at Jebel Ali');
+  await admin.selectOption('dialog [name=work_type_id]', { label: 'Customs clearance' });
+  await admin.fill('dialog [name=estimated_value]', '3000');
+  await admin.click('dialog button:text("Save lead")');
+  await admin.waitForSelector('h1:text("Al Noor Trading")');
+  await admin.waitForSelector('.badge.stage-new');
+  await admin.click('a.row-link:text("Clearance of 2 x 40ft at Jebel Ali")');
+  await admin.waitForSelector('.stage-step.current:text("New")');
+
+  // Quotation from the opportunity, emailed, then a fee revision
+  await admin.click('a.btn:text("+ Quotation")');
+  await admin.waitForSelector('h1:text("New quotation")');
+  assert.equal(await admin.inputValue('[name=subject]'), 'Clearance of 2 x 40ft at Jebel Ali');
+  await admin.fill('[name=attention]', 'Omar Khalid');
+  await admin.fill('.l-desc', 'Customs clearance per container');
+  await admin.fill('.l-qty', '2');
+  await admin.fill('.l-price', '1500');
+  await admin.click('button:text("Save as draft")');
+  await admin.waitForSelector('.inv-title:text("QUOTATION")');
+  const qNumber = (await admin.textContent('h1')).trim();
+  await admin.click('button:text("Email to customer")');
+  await admin.click('dialog button:text("I\'ve sent it")');
+  await admin.waitForSelector('.badge:text("Awaiting reply")');
+  const [pdf] = await Promise.all([admin.waitForEvent('download'), admin.click('button:text-is("PDF")')]);
+  assert.equal(fs.readFileSync(await pdf.path()).subarray(0, 5).toString(), '%PDF-');
+  await admin.click('button:text("Revise fees")');
+  await admin.waitForSelector(`h1:text("Edit ${qNumber}-R1")`);
+  await admin.fill('.l-price', '1350');
+  await admin.click('button:text("Save changes")');
+  await admin.waitForSelector(`h1:text("${qNumber}-R1")`);
+  await admin.click('button:text("Email to customer")');
+  await admin.click('dialog button:text("I\'ve sent it")');
+  await admin.waitForSelector('.list .badge:text("Revised")');
+  if (SHOTS) await admin.screenshot({ path: `${SHOTS}/crm-quotation.png`, fullPage: true });
+
+  // Work confirmation: creates the job and the proforma
+  await admin.click('button:text("Confirm work")');
+  await admin.selectOption('dialog [name=accept_method]', 'lpo');
+  await admin.fill('dialog [name=accept_reference]', 'LPO-7781');
+  await admin.click('dialog button:text("Confirm work")');
+  await admin.waitForSelector('h2:text("Work confirmed")');
+  assert.ok(await admin.isVisible('dd:text("LPO-7781")'));
+  await admin.click('.confirm-card a:has-text("PRO-")');
+  await admin.waitForSelector('.inv-title:text("PROFORMA INVOICE")');
+  assert.ok(await admin.isVisible('dd.grand:text("AED 2,835.00")'));
+
+  // Pipeline and CRM dashboard
+  await admin.goto(base + '#/crm/pipeline');
+  await admin.waitForSelector('.pipe-col[data-stage=won] .pipe-card:has-text("Clearance of 2 x 40ft")');
+  if (SHOTS) await admin.screenshot({ path: `${SHOTS}/crm-pipeline.png`, fullPage: true });
+
+  // A second lead: a follow-up, then lost
+  await admin.goto(base + '#/crm/leads');
+  await admin.click('button:text("+ New lead")');
+  await admin.fill('dialog [name=name]', 'Desert Foods');
+  await admin.fill('dialog [name=opportunity_title]', 'Reefer transport');
+  await admin.fill('dialog [name=estimated_value]', '4000');
+  await admin.click('dialog button:text("Save lead")');
+  await admin.waitForSelector('h1:text("Desert Foods")');
+  await admin.goto(base + '#/crm/follow-ups?when=week');
+  await admin.waitForSelector('.list .body:text("Follow up on the enquiry")');
+  await admin.click('li:has-text("Desert Foods") button:text("Done")');
+  await admin.waitForSelector('text=Done');
+  await admin.goto(base + '#/crm/leads');
+  await admin.click('a.row-link:text("Desert Foods")');
+  await admin.click('button:text("Mark as lost")');
+  await admin.selectOption('dialog [name=reason_id]', { label: 'Price too high' });
+  await admin.fill('dialog [name=note]', 'Went with a cheaper carrier');
+  await admin.click('dialog button:text("Save")');
+  await admin.waitForSelector('text=Lost lead: Price too high - Went with a cheaper carrier');
+  await admin.goto(base + '#/crm/lost');
+  await admin.waitForSelector('a.row-link:text("Desert Foods")');
+
+  // Reports and contacts
+  await admin.goto(base + '#/crm/reports');
+  await admin.waitForSelector('h2:text("Salesperson performance")');
+  assert.ok(await admin.isVisible('td:text("Hisham M")'));
+  if (SHOTS) await admin.screenshot({ path: `${SHOTS}/crm-reports.png`, fullPage: true });
+  await admin.goto(base + '#/crm/contacts?q=omar');
+  await admin.waitForSelector('td a:text("Al Noor Trading")');
+  await admin.goto(base + '#/crm');
+  await admin.waitForSelector('h2:text("Pipeline by stage")');
+  if (SHOTS) await admin.screenshot({ path: `${SHOTS}/crm-dashboard.png`, fullPage: true });
+  assert.deepEqual(errors, []);
+});

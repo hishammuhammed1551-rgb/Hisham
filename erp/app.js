@@ -24,6 +24,7 @@ function h(tag, attrs, ...children) {
     if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
     else if (k === 'class') el.className = v;
     else if (k === 'html') el.innerHTML = v; // static markup (icons) only
+    else if (k === 'style') el.style.cssText = v; // via CSSOM, which the Content-Security-Policy allows
     else el.setAttribute(k, v === true ? '' : v);
   }
   for (const c of children.flat(Infinity)) {
@@ -72,7 +73,7 @@ const ROLE_OPTIONS = [['employee', 'Employee (HR only)'], ['staff', 'Team member
 const isEmployee = () => state.user?.role === 'employee';
 const TASK_STATUS = { new: 'New', in_progress: 'In progress', waiting: 'Waiting', done: 'Done', cancelled: 'Cancelled' };
 const PRIORITY = { low: 'Low', normal: 'Normal', high: 'High', urgent: 'Urgent' };
-const INVOICE_KIND = { proforma: 'Proforma invoice', tax: 'Tax invoice', credit_note: 'Tax credit note' };
+const INVOICE_KIND = { proforma: 'Proforma invoice', tax: 'Tax invoice', credit_note: 'Tax credit note', quotation: 'Quotation' };
 const INVOICE_STATUS = { draft: 'Draft', sent: 'Sent', paid: 'Paid', cancelled: 'Cancelled' };
 const VAT_CODES = { standard: '5% VAT', zero: '0% (zero-rated)', exempt: 'Exempt', out_of_scope: 'No VAT (disbursement)' };
 const invoiceBadge = st => h('span', { class: `badge inv-${st}` }, INVOICE_STATUS[st] || st);
@@ -280,7 +281,19 @@ function layout(active, ...content) {
         link('#/hr/people', 'users', 'Team', 'hr-people'))
       : h('nav', { class: 'nav', 'aria-label': 'Main' },
         link('#/', 'home', 'Dashboard', 'dashboard'),
+        h('div', { class: 'nav-heading' }, 'CRM'),
+        link('#/crm', 'chart', 'CRM dashboard', 'crm'),
+        link('#/crm/leads', 'follow_up', 'Leads', 'crm-leads'),
         link('#/customers', 'users', 'Customers', 'customers'),
+        link('#/crm/contacts', 'users', 'Contacts', 'crm-contacts'),
+        link('#/crm/follow-ups', 'follow_up', 'Follow-ups', 'crm-follow-ups'),
+        link('#/crm/opportunities', 'tag', 'Opportunities', 'crm-opportunities'),
+        link('#/crm/quotations', 'invoice', 'Quotations', 'crm-quotations'),
+        link('#/crm/pipeline', 'chart', 'Sales pipeline', 'crm-pipeline'),
+        link('#/crm/confirmations', 'task', 'Work confirmation', 'crm-confirmations'),
+        link('#/crm/lost', 'note', 'Lost leads', 'crm-lost'),
+        link('#/crm/reports', 'chart', 'CRM reports', 'crm-reports'),
+        h('div', { class: 'nav-heading' }, 'Work'),
         link('#/tasks', 'task', 'Tasks', 'tasks'),
         link('#/renewals', 'renew', 'Renewals', 'renewals'),
         link('#/invoices', 'invoice', 'Invoices', 'invoices'),
@@ -307,8 +320,6 @@ function layout(active, ...content) {
         link('#/hr/leave', 'meeting', 'Leave', 'hr-leave'),
         link('#/hr/payslips', 'invoice', 'Payslips', 'hr-payslips'),
         link('#/hr/people', 'users', 'Team', 'hr-people'),
-        h('div', { class: 'nav-heading' }, 'Next modules'),
-        soon('chart', 'Expenses & reports'),
         isManager() && h('div', { class: 'nav-heading' }, 'Manage'),
         isManager() && link('#/work-types', 'tag', 'Types', 'work-types'),
         isAdmin && link('#/users', 'key', 'Users', 'users'),
@@ -745,6 +756,7 @@ function contactDialog(customerId, contact, refresh) {
 
 async function viewCustomer(id) {
   const { customer: c, today } = await rpc('get_customer', { p_id: id });
+  const salesCards = await customerSalesCards(c);
   const refresh = () => render();
   const isAdmin = state.user.role === 'admin';
 
@@ -801,7 +813,8 @@ async function viewCustomer(id) {
   // Activity: log form + timeline with filter tabs
   let kind = 'note';
   const due = input('due_at', '', { type: 'date', min: today });
-  const dueField = field('Due date', due);
+  await loadUsers();
+  const dueField = h('div', { class: 'form-grid' }, field('Due date', due), field('For', select('assigned_to', '', peopleOptions())));
   dueField.hidden = true;
   const kindTabs = h('div', { class: 'tabs', role: 'group', 'aria-label': 'Entry type' },
     Object.entries(KIND_LABEL).map(([k, label]) => h('button', {
@@ -860,6 +873,8 @@ async function viewCustomer(id) {
 
   return layout('customers',
     pageHead(c.name, null, [
+      c.status === 'lead' && !c.lost_at && h('button', { class: 'btn btn-danger', onclick: () => lostReasonDialog(`Mark ${c.name} as lost`,
+        data => rpc('set_lead_lost', { p_customer: id, p_lost: true, p_reason: Number(data.reason_id), p_note: data.note })) }, 'Mark as lost'),
       isManager() && h('a', { class: 'btn btn-secondary', href: `#/finance/customers/${id}/statement` }, 'Statement'),
       isManager() && h('a', { class: 'btn btn-secondary', href: `#/finance/receipts/new?customer=${id}` }, '+ Receipt'),
       h('a', { class: 'btn btn-secondary', href: `#/customers/${id}/edit` }, 'Edit'),
@@ -881,6 +896,7 @@ async function viewCustomer(id) {
           h('div', { class: 'card-head' }, h('h2', {}, 'Details')),
           h('dl', { class: 'facts' }, facts.map(([k, v]) => [h('dt', {}, k), h('dd', {}, v)])),
           c.notes && [h('h3', { class: 'notes-heading' }, 'Notes'), h('p', { class: 'prewrap' }, c.notes)]),
+        salesCards,
         contacts,
         tasksCard,
         h('section', { class: 'card' },
@@ -1169,8 +1185,8 @@ function workTypeDialog(w, refresh, accounts = [], departments = []) {
 
 async function viewWorkTypes() {
   if (!isManager()) return viewNotFound();
-  const [types, renewalTypes, accounts, departments] = await Promise.all([rpc('list_work_types'), rpc('list_renewal_types'),
-    rpc('list_accounts', { p_include_inactive: false }), rpc('list_departments')]);
+  const [types, renewalTypes, accounts, departments, lostReasons] = await Promise.all([rpc('list_work_types'), rpc('list_renewal_types'),
+    rpc('list_accounts', { p_include_inactive: false }), rpc('list_departments'), rpc('list_lost_reasons')]);
   const refresh = () => render();
   const addForm = handleForm(h('form', { class: 'form' },
     h('div', { class: 'inline-form' },
@@ -1193,7 +1209,8 @@ async function viewWorkTypes() {
         h('td', {}, w.open_tasks),
         h('td', {}, w.active ? h('span', { class: 'badge badge-active' }, 'In use') : h('span', { class: 'badge badge-inactive' }, 'Switched off')),
         h('td', {}, h('button', { class: 'btn btn-secondary btn-sm', onclick: () => workTypeDialog(w, refresh, accounts, departments) }, 'Edit')))))))),
-    departmentsCard(departments, refresh));
+    departmentsCard(departments, refresh),
+    lostReasonsCard(lostReasons, refresh));
 }
 
 // ---------- invoices ----------
@@ -1424,9 +1441,13 @@ function paymentLines(sup) {
 
 const PROFORMA_NOTE = 'This proforma invoice is not a tax invoice. A tax invoice will be issued when the work is completed.';
 
-const docTitle = inv => (inv.kind === 'credit_note' ? 'TAX CREDIT NOTE' : inv.kind === 'tax' ? 'TAX INVOICE' : 'PROFORMA INVOICE');
+const docTitle = inv => (inv.kind === 'quotation' ? 'QUOTATION' : inv.kind === 'credit_note' ? 'TAX CREDIT NOTE' : inv.kind === 'tax' ? 'TAX INVOICE' : 'PROFORMA INVOICE');
 
 function docMeta(inv) {
+  if (inv.kind === 'quotation') {
+    return [['Quotation no.', inv.number], ['Date', fmtDate(inv.issue_date)], inv.valid_until && ['Valid until', fmtDate(inv.valid_until)],
+      inv.attention && ['Attention', inv.attention]].filter(Boolean);
+  }
   if (inv.kind === 'credit_note') {
     return [['Credit note no.', inv.number], ['Date', fmtDate(inv.issue_date)], ['Against invoice', inv.invoice_number],
       inv.invoice_date && ['Invoice date', fmtDate(inv.invoice_date)]].filter(Boolean);
@@ -1453,10 +1474,11 @@ function invoiceDocument(inv) {
         h('div', { class: 'inv-title' }, docTitle(inv)),
         h('dl', { class: 'inv-meta' }, meta.map(([k, v]) => [h('dt', {}, k), h('dd', {}, v)])))),
     h('section', { class: 'inv-billto' },
-      h('div', { class: 'inv-label' }, 'Bill to'),
+      h('div', { class: 'inv-label' }, inv.kind === 'quotation' ? 'Prepared for' : 'Bill to'),
       h('strong', {}, inv.customer_name),
       inv.customer_address && h('div', { class: 'prewrap' }, inv.customer_address),
       inv.customer_trn && h('div', {}, `TRN: ${inv.customer_trn}`)),
+    inv.kind === 'quotation' && inv.subject && h('p', {}, h('strong', {}, `Subject: ${inv.subject}`)),
     h('div', { class: 'table-wrap' }, h('table', { class: 'inv-lines' },
       h('thead', {}, h('tr', {},
         h('th', {}, '#'), h('th', {}, 'Description'), h('th', { class: 'num' }, 'Qty'), h('th', { class: 'num' }, 'Unit price'),
@@ -1473,7 +1495,8 @@ function invoiceDocument(inv) {
         h('dt', {}, 'Paid'), h('dd', {}, `- ${money(inv.amount_paid)}`),
         h('dt', { class: 'grand' }, 'Balance due'), h('dd', { class: 'grand' }, money(Number(inv.total) - Number(inv.amount_paid)))]),
     inv.notes && h('p', { class: 'prewrap' }, inv.notes),
-    inv.kind !== 'credit_note' && pay.length > 0 && h('section', { class: 'inv-pay' }, h('div', { class: 'inv-label' }, 'Payment details'), pay.map(l => h('div', {}, l))),
+    inv.kind === 'quotation' && inv.terms && h('section', { class: 'inv-pay' }, h('div', { class: 'inv-label' }, 'Terms and conditions'), h('p', { class: 'prewrap' }, inv.terms)),
+    !['credit_note', 'quotation'].includes(inv.kind) && pay.length > 0 && h('section', { class: 'inv-pay' }, h('div', { class: 'inv-label' }, 'Payment details'), pay.map(l => h('div', {}, l))),
     sup.invoice_notes && h('p', { class: 'muted prewrap' }, sup.invoice_notes),
     inv.kind === 'proforma' && h('p', { class: 'muted' }, PROFORMA_NOTE));
 }
@@ -1517,12 +1540,18 @@ function buildInvoicePdf(inv) {
   y += 7;
 
   // Bill to
-  doc.setFont('helvetica', 'bold'); doc.setFontSize(8); doc.setTextColor(...GREY); doc.text('BILL TO', M, y);
+  doc.setFont('helvetica', 'bold'); doc.setFontSize(8); doc.setTextColor(...GREY); doc.text(inv.kind === 'quotation' ? 'PREPARED FOR' : 'BILL TO', M, y);
   doc.setFontSize(11); doc.setTextColor(...DARK); doc.text(pdfText(inv.customer_name), M, y + 5.5);
   doc.setFont('helvetica', 'normal'); doc.setFontSize(9);
   const billLines = [...String(inv.customer_address || '').split('\n'), inv.customer_trn && `TRN: ${inv.customer_trn}`].filter(Boolean).map(pdfText);
   billLines.forEach((l, i) => doc.text(l, M, y + 10.5 + i * LH));
   y += 10.5 + billLines.length * LH + 3;
+  if (inv.kind === 'quotation' && inv.subject) {
+    doc.setFont('helvetica', 'bold'); doc.setFontSize(10); doc.setTextColor(...DARK);
+    const subj = doc.splitTextToSize(pdfText(`Subject: ${inv.subject}`), W - 2 * M);
+    doc.text(subj, M, y + 2);
+    y += subj.length * 5 + 3;
+  }
 
   // Charges
   window.autoTable(doc, {
@@ -1570,7 +1599,8 @@ function buildInvoicePdf(inv) {
     y += 4;
   };
   block('Notes', inv.notes ? String(inv.notes).split('\n') : []);
-  if (inv.kind !== 'credit_note') block('Payment details', paymentLines(sup));
+  if (inv.kind === 'quotation') block('Terms and conditions', inv.terms ? String(inv.terms).split('\n') : []);
+  if (!['credit_note', 'quotation'].includes(inv.kind)) block('Payment details', paymentLines(sup));
   block('', sup.invoice_notes ? String(sup.invoice_notes).split('\n') : []);
   if (inv.kind === 'proforma') block('', [PROFORMA_NOTE]);
 
@@ -1755,7 +1785,10 @@ async function viewCompanySettings() {
       field('IBAN', input('iban', c.iban, { maxlength: 50, placeholder: 'AE07 0331 2345 6789 0123 456' })),
       field('SWIFT / BIC', input('swift', c.swift, { maxlength: 20 })),
       field('Note printed on every invoice (optional)', textarea('invoice_notes', c.invoice_notes, { rows: 2, maxlength: 2000,
-        placeholder: 'e.g. Thank you for your business. Please quote the invoice number with your payment.' }), { full: true })),
+        placeholder: 'e.g. Thank you for your business. Please quote the invoice number with your payment.' }), { full: true }),
+      field('Quotations valid for (days)', input('quotation_valid_days', c.quotation_valid_days ?? 30, { type: 'number', min: 1, max: 365 })),
+      field('Standard terms on quotations (optional)', textarea('quotation_terms', c.quotation_terms, { rows: 3, maxlength: 3000,
+        placeholder: 'e.g. Prices exclude duty and port charges unless stated. 50% advance, balance on completion.' }), { full: true })),
     h('div', {}, h('button', { class: 'btn btn-primary', type: 'submit' }, 'Save'))),
   async data => {
     await rpc('save_company_settings', { p_data: data });
@@ -5509,6 +5542,667 @@ async function profitabilityReport(from, to, by, go) {
   };
 }
 
+// ---------- CRM ----------
+
+const STAGES = [['new', 'New'], ['contacted', 'Contacted'], ['quotation', 'Quotation sent'], ['negotiation', 'Negotiation'], ['won', 'Won'], ['lost', 'Lost']];
+const STAGE_LABEL = Object.fromEntries(STAGES);
+const stageBadge = s => h('span', { class: `badge stage-${s}` }, STAGE_LABEL[s] || s);
+const QUOTE_STATUS = { draft: 'Draft', sent: 'Sent', accepted: 'Accepted', rejected: 'Rejected', superseded: 'Revised', cancelled: 'Cancelled' };
+const ACCEPT_METHOD = { email: 'By email', signed: 'Signed quotation', lpo: 'LPO / purchase order', whatsapp: 'WhatsApp', phone: 'By phone', in_person: 'In person' };
+const LEAD_SOURCES = ['Website', 'Referral', 'Phone call', 'Walk-in', 'Email', 'Social media', 'Exhibition', 'Existing customer', 'Cold call'];
+
+function quoteBadge(q, today) {
+  if (q.status === 'sent' && q.valid_until && today && q.valid_until < today) return h('span', { class: 'badge badge-overdue' }, 'Expired');
+  const cls = { draft: 'badge-plain', sent: 'inv-sent', accepted: 'inv-paid', rejected: 'inv-cancelled', superseded: 'badge-plain', cancelled: 'inv-cancelled' }[q.status];
+  return h('span', { class: `badge ${cls}` }, q.status === 'sent' ? 'Awaiting reply' : QUOTE_STATUS[q.status]);
+}
+
+const peopleOptions = (empty = 'Me') => [['', empty], ...(state.users || []).filter(u => u.active && u.role !== 'employee').map(u => [u.id, u.name])];
+
+async function lostReasonDialog(title, onSave, extra) {
+  const reasons = (await rpc('list_lost_reasons')).filter(r => r.active);
+  const dlg = openDialog(title, handleForm(h('form', { class: 'form' },
+    field('Reason', select('reason_id', '', [['', 'Pick a reason…'], ...reasons.map(r => [String(r.id), r.name])], { required: true })),
+    field('Details (optional)', textarea('note', '', { rows: 2, maxlength: 1000, placeholder: 'e.g. Chose ABC Logistics at AED 1,200' })),
+    extra,
+    h('div', { class: 'btn-row' },
+      h('button', { class: 'btn btn-danger', type: 'submit' }, 'Save'),
+      h('button', { class: 'btn btn-secondary', type: 'button', onclick: () => dlg.close() }, 'Cancel'))),
+  async data => { await onSave(data); dlg.close(); render(); }));
+}
+
+// ---------- CRM dashboard ----------
+
+async function viewCrmDashboard() {
+  const d = await rpc('crm_dashboard');
+  const closed = d.won_year.count + d.lost_year;
+  const rate = closed ? `${Math.round(d.won_year.count / closed * 100)}%` : '—';
+  const tile = (label, value, href, sub, cls = '') => h('a', { class: `card stat ${cls}`, href }, h('div', { class: 'label' }, label),
+    h('div', { class: 'value' }, value), sub && h('div', { class: 'meta' }, sub));
+  const maxStage = Math.max(1, ...d.by_stage.map(s => Number(s.value)));
+  return layout('crm',
+    pageHead('CRM', 'New business: leads, opportunities, quotations and confirmed work.', [
+      h('a', { class: 'btn btn-secondary', href: '#/crm/quotations/new' }, '+ Quotation'),
+      h('button', { class: 'btn btn-primary', onclick: () => newLeadDialog() }, '+ New lead'),
+    ]),
+    h('div', { class: 'grid stats' },
+      tile('Open leads', d.leads_open, '#/crm/leads', `${d.leads_new_month} new this month`),
+      tile('Pipeline', money(d.pipeline.value), '#/crm/pipeline', `${d.pipeline.count} open · weighted ${money(d.pipeline.weighted)}`),
+      tile('Quotations awaiting reply', d.quotes_awaiting.count, '#/crm/quotations?status=sent', `${money(d.quotes_awaiting.value)}${d.quotes_expired ? ` · ${d.quotes_expired} expired` : ''}`),
+      tile('Won this year', money(d.won_year.value), '#/crm/reports', `${d.won_year.count} job${d.won_year.count === 1 ? '' : 's'} · conversion ${rate}`),
+      tile('Follow-ups due', d.follow_ups.mine_overdue + d.follow_ups.mine_today, '#/crm/follow-ups',
+        `${d.follow_ups.mine_overdue} overdue, ${d.follow_ups.mine_today} today (yours)`, d.follow_ups.mine_overdue ? 'stat-alert' : '')),
+    h('div', { class: 'grid two-col' },
+      h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Pipeline by stage'), h('a', { class: 'btn btn-secondary btn-sm', href: '#/crm/pipeline' }, 'Open board')),
+        h('ul', { class: 'bars' }, d.by_stage.map(s => h('li', {},
+          h('div', { class: 'bar-label' }, h('span', {}, STAGE_LABEL[s.stage]), h('span', { class: 'muted' }, `${s.count} · ${money(s.value)}`)),
+          h('div', { class: 'bar' }, h('span', { class: `bar-fill stage-${s.stage}`, style: `width:${Math.round(Number(s.value) / maxStage * 100)}%` })))))),
+      h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'My follow-ups'), h('a', { class: 'btn btn-secondary btn-sm', href: '#/crm/follow-ups' }, 'See all')),
+        d.my_follow_ups.length ? h('ul', { class: 'list' }, d.my_follow_ups.map(f => h('li', {},
+          h('div', { class: 'grow' }, h('div', { class: 'body' }, f.body), h('div', { class: 'meta' }, h('a', { href: `#/customers/${f.customer_id}` }, f.customer_name))),
+          h('span', { class: `badge ${f.due_at < d.today ? 'badge-overdue' : 'badge-plain'}` }, f.due_at < d.today ? `Overdue · ${fmtDate(f.due_at)}` : fmtDate(f.due_at)))))
+          : h('p', { class: 'empty' }, 'Nothing due in the next two days.'))),
+    h('div', { class: 'grid two-col' },
+      h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Quotations awaiting reply'), h('a', { class: 'btn btn-secondary btn-sm', href: '#/crm/confirmations' }, 'Work confirmation')),
+        d.awaiting.length ? h('ul', { class: 'list' }, d.awaiting.map(q => h('li', {},
+          h('div', { class: 'grow' }, h('a', { class: 'row-link', href: `#/crm/quotations/${q.id}` }, `${q.number} · ${q.customer_name}`),
+            h('div', { class: 'meta' }, `${q.subject} · sent ${fmtDate(q.sent_at)}`)),
+          h('div', { class: 'badge-stack' }, h('strong', {}, money(q.total)), quoteBadge({ ...q, status: 'sent' }, d.today)))))
+          : h('p', { class: 'empty' }, 'None.')),
+      h('section', { class: 'card' }, h('h2', {}, 'Recently won'),
+        d.recent_won.length ? h('ul', { class: 'list' }, d.recent_won.map(o => h('li', {},
+          h('div', { class: 'grow' }, h('a', { class: 'row-link', href: `#/crm/opportunities/${o.id}` }, o.title), h('div', { class: 'meta' }, `${o.customer_name} · ${fmtDate(o.closed_at)}`)),
+          h('strong', {}, money(o.estimated_value)))))
+          : h('p', { class: 'empty' }, 'Nothing won yet.'))));
+}
+
+// ---------- leads ----------
+
+async function newLeadDialog() {
+  const [workTypes] = await Promise.all([rpc('list_work_types'), loadUsers()]);
+  const dlg = openDialog('New lead', handleForm(h('form', { class: 'form' },
+    h('div', { class: 'form-grid' },
+      field('Company or person', input('name', '', { required: true, maxlength: 200 }), { full: true }),
+      field('Type', select('kind', 'company', [['company', 'Company'], ['individual', 'Individual']])),
+      field('Source', input('source', '', { maxlength: 100, list: 'lead-sources', placeholder: 'How did they find us?' })),
+      field('Contact person', input('contact_name', '', { maxlength: 200 })),
+      field('Job title', input('job_title', '', { maxlength: 100 })),
+      field('Email', input('email', '', { type: 'email', maxlength: 200 })),
+      field('Phone', input('phone', '', { type: 'tel', maxlength: 20 })),
+      field('What they need', input('opportunity_title', '', { maxlength: 200, placeholder: 'e.g. Clearance of 2 x 40ft from Jebel Ali' }), { full: true }),
+      field('Service', select('work_type_id', '', [['', '—'], ...workTypes.filter(w => w.active).map(w => [String(w.id), w.name])])),
+      field('Estimated value (AED)', input('estimated_value', '', { type: 'number', min: 0, step: '0.01' })),
+      field('Salesperson', select('owner_id', '', peopleOptions())),
+      field('First follow-up on', input('follow_up_on', addDays(localToday(), 1), { type: 'date' })),
+      field('Notes', textarea('notes', '', { rows: 2, maxlength: 5000 }), { full: true })),
+    h('datalist', { id: 'lead-sources' }, LEAD_SOURCES.map(s => h('option', { value: s }))),
+    h('div', { class: 'btn-row' },
+      h('button', { class: 'btn btn-primary', type: 'submit' }, 'Save lead'),
+      h('button', { class: 'btn btn-secondary', type: 'button', onclick: () => dlg.close() }, 'Cancel'))),
+  async data => {
+    const cid = await rpc('create_lead', { p_data: data });
+    dlg.close();
+    toast('Lead saved');
+    location.hash = `#/customers/${cid}`;
+  }));
+}
+
+async function viewLeads(params) {
+  const [data] = await Promise.all([rpc('list_leads', { p_q: params.q || null, p_owner: params.owner || null, p_source: params.source || null }), loadUsers()]);
+  const setParam = paramSetter('#/crm/leads', params);
+  let timer;
+  return layout('crm-leads',
+    pageHead('Leads', `${data.rows.length} open lead${data.rows.length === 1 ? '' : 's'} · new enquiries not yet confirmed`, [
+      h('a', { class: 'btn btn-secondary', href: '#/crm/lost' }, 'Lost leads'),
+      h('button', { class: 'btn btn-primary', onclick: () => newLeadDialog() }, '+ New lead'),
+    ]),
+    h('section', { class: 'card' },
+      h('div', { class: 'filters' },
+        input('q', params.q, { type: 'search', placeholder: 'Search name, contact, email or phone…', 'aria-label': 'Search leads',
+          oninput: e => { clearTimeout(timer); timer = setTimeout(() => setParam('q', e.target.value.trim()), 350); } }),
+        select('owner', params.owner, [['', 'Everyone\'s leads'], ['me', 'My leads'], ['none', 'No salesperson'], ...state.users.filter(u => u.active && u.role !== 'employee').map(u => [u.id, u.name])],
+          { 'aria-label': 'Salesperson', onchange: e => setParam('owner', e.target.value) }),
+        select('source', params.source, [['', 'Any source'], ...data.sources.map(s => [s, s])], { 'aria-label': 'Source', onchange: e => setParam('source', e.target.value) })),
+      data.rows.length
+        ? h('div', { class: 'table-wrap' }, h('table', {},
+            h('thead', {}, h('tr', {}, h('th', {}, 'Lead'), h('th', { class: 'hide-sm' }, 'Source'), h('th', { class: 'hide-sm' }, 'Salesperson'),
+              h('th', { class: 'num' }, 'Pipeline'), h('th', {}, 'Next follow-up'))),
+            h('tbody', {}, data.rows.map(l => h('tr', {},
+              h('td', {}, h('a', { class: 'row-link', href: `#/customers/${l.id}` }, l.name),
+                h('div', { class: 'meta muted' }, [l.contact_name, l.phone || l.email].filter(Boolean).join(' · ') || l.services || '')),
+              h('td', { class: 'hide-sm' }, l.source || h('span', { class: 'muted' }, '—')),
+              h('td', { class: 'hide-sm' }, l.owner_name || h('span', { class: 'muted' }, '—')),
+              h('td', { class: 'num' }, Number(l.pipeline_value) ? money(l.pipeline_value) : h('span', { class: 'muted' }, '—')),
+              h('td', {}, l.next_follow_up ? h('span', { class: `badge ${l.next_follow_up < data.today ? 'badge-overdue' : 'badge-plain'}` }, fmtDate(l.next_follow_up))
+                : h('span', { class: 'badge badge-overdue' }, 'None set')))))))
+        : h('p', { class: 'empty' }, params.q || params.owner || params.source ? 'No leads match.' : 'No open leads. Click "+ New lead" when an enquiry comes in.')));
+}
+
+// ---------- contacts ----------
+
+async function viewContactsDirectory(params) {
+  const rows = await rpc('list_all_contacts', { p_q: params.q || null });
+  let timer;
+  const header = ['Name', 'Job title', 'Company', 'Email', 'Phone'];
+  const exportRows = rows.map(k => [k.name, k.job_title || '', k.customer_name, k.email || '', k.phone || '']);
+  return layout('crm-contacts',
+    pageHead('Contacts', 'Everyone you deal with at your leads and customers. Add contacts on the customer\'s page.',
+      exportButtons('Contacts', 'Contacts', `${rows.length} contacts`, header, exportRows, [])),
+    h('section', { class: 'card' },
+      h('div', { class: 'filters' }, input('q', params.q, { type: 'search', placeholder: 'Search name, company, email, phone or job title…', 'aria-label': 'Search contacts',
+        oninput: e => { clearTimeout(timer); timer = setTimeout(() => { location.hash = '#/crm/contacts' + (e.target.value.trim() ? '?q=' + encodeURIComponent(e.target.value.trim()) : ''); }, 350); } })),
+      rows.length ? h('div', { class: 'table-wrap' }, h('table', {},
+        h('thead', {}, h('tr', {}, h('th', {}, 'Name'), h('th', {}, 'Company'), h('th', { class: 'hide-sm' }, 'Email'), h('th', {}, 'Phone'))),
+        h('tbody', {}, rows.map(k => h('tr', {},
+          h('td', {}, h('strong', {}, k.name), k.is_primary && [' ', h('span', { class: 'badge badge-plain' }, 'Main')], k.job_title && h('div', { class: 'meta muted' }, k.job_title)),
+          h('td', {}, h('a', { href: `#/customers/${k.customer_id}` }, k.customer_name), ' ', statusBadge(k.customer_status)),
+          h('td', { class: 'hide-sm' }, k.email ? h('a', { href: `mailto:${k.email}` }, k.email) : '—'),
+          h('td', {}, k.phone ? h('a', { href: `tel:${k.phone.replace(/[^+\d]/g, '')}` }, k.phone) : '—'))))))
+        : h('p', { class: 'empty' }, params.q ? 'No contacts match.' : 'No contacts yet.')));
+}
+
+// ---------- follow-ups ----------
+
+async function followUpDialog(preset = {}) {
+  const [customers] = await Promise.all([rpc('customer_options'), loadUsers()]);
+  const dlg = openDialog('New follow-up', handleForm(h('form', { class: 'form' },
+    h('div', { class: 'form-grid' },
+      field('Lead or customer', select('customer_id', preset.customer_id ? String(preset.customer_id) : '', [['', 'Pick…'], ...customers.map(c => [String(c.id), c.name])], { required: true })),
+      field('Due on', input('due_at', localToday(), { type: 'date', required: true })),
+      field('What to do', textarea('body', '', { rows: 2, required: true, maxlength: 5000, placeholder: 'e.g. Call to check if they received the quotation' }), { full: true }),
+      field('For', select('assigned_to', '', peopleOptions()))),
+    h('div', { class: 'btn-row' },
+      h('button', { class: 'btn btn-primary', type: 'submit' }, 'Save'),
+      h('button', { class: 'btn btn-secondary', type: 'button', onclick: () => dlg.close() }, 'Cancel'))),
+  async data => {
+    await rpc('add_activity', { p_customer_id: Number(data.customer_id), p_data: { kind: 'follow_up', body: data.body, due_at: data.due_at,
+      assigned_to: data.assigned_to || null, opportunity_id: preset.opportunity_id || null } });
+    dlg.close();
+    toast('Follow-up saved');
+    render();
+  }));
+}
+
+async function viewFollowUps(params) {
+  const when = params.when || 'open';
+  const who = params.who || 'mine';
+  const data = await rpc('list_follow_ups', { p_when: when, p_who: who });
+  const go = (k, v) => { const n = new URLSearchParams({ when, who }); n.set(k, v); location.hash = '#/crm/follow-ups?' + n; };
+  const WHEN = [['open', 'All open'], ['overdue', `Overdue (${data.counts.overdue})`], ['today', `Today (${data.counts.today})`], ['week', `Next 7 days (${data.counts.week})`], ['later', 'Later'], ['done', 'Done']];
+  return layout('crm-follow-ups',
+    pageHead('Follow-ups', 'Calls, meetings, emails and reminders to chase.', [
+      h('button', { class: 'btn btn-primary', onclick: () => followUpDialog() }, '+ Follow-up'),
+    ]),
+    h('div', { class: 'filters report-dates' },
+      h('div', { class: 'tabs' }, WHEN.map(([k, label]) => h('button', { type: 'button', 'aria-pressed': String(when === k), onclick: () => go('when', k) }, label))),
+      select('who', who, [['mine', 'Mine'], ['all', 'Everyone']], { 'aria-label': 'Whose', onchange: e => go('who', e.target.value) })),
+    h('section', { class: 'card' },
+      data.rows.length ? h('ul', { class: 'list' }, data.rows.map(f => {
+        const overdue = !f.done && f.due_at < data.today;
+        const phone = f.contact_phone || f.customer_phone;
+        return h('li', { class: f.done ? 'done' : '' },
+          h('span', { class: 'kind-icon' }, icon('follow_up')),
+          h('div', { class: 'grow' },
+            h('div', { class: 'body' }, f.body),
+            h('div', { class: 'meta' }, h('a', { href: `#/customers/${f.customer_id}` }, f.customer_name), ' ', statusBadge(f.customer_status),
+              f.opportunity_title && [' · ', h('a', { href: `#/crm/opportunities/${f.opportunity_id}` }, f.opportunity_title)],
+              who === 'all' && ` · for ${f.assignee_name || 'Unknown'}`,
+              phone && [' · ', h('a', { href: `tel:${phone.replace(/[^+\d]/g, '')}` }, phone)])),
+          h('div', { class: 'badge-stack' },
+            h('span', { class: `badge ${overdue ? 'badge-overdue' : 'badge-plain'}` }, overdue ? `Overdue · ${fmtDate(f.due_at)}` : f.due_at === data.today ? 'Today' : fmtDate(f.due_at)),
+            h('button', { class: 'btn btn-secondary btn-sm', onclick: async () => {
+              try { await rpc('set_follow_up_done', { p_id: f.id, p_done: !f.done }); toast(f.done ? 'Reopened' : 'Done'); render(); } catch (err) { toast(err.message, true); }
+            } }, f.done ? 'Reopen' : 'Done')));
+      })) : h('p', { class: 'empty' }, 'Nothing here.')));
+}
+
+// ---------- opportunities and pipeline ----------
+
+async function opportunityDialog(o = {}) {
+  const [customers, workTypes] = await Promise.all([rpc('customer_options'), rpc('list_work_types'), loadUsers()]);
+  const dlg = openDialog(o.id ? 'Edit opportunity' : 'New opportunity', handleForm(h('form', { class: 'form' },
+    h('div', { class: 'form-grid' },
+      field('Lead or customer', select('customer_id', o.customer_id ? String(o.customer_id) : '', [['', 'Pick…'], ...customers.map(c => [String(c.id), c.name])], { required: true })),
+      field('What the job is', input('title', o.title, { required: true, maxlength: 200, placeholder: 'e.g. Sea freight 2 x 40ft Shanghai to Jebel Ali' })),
+      field('Service', select('work_type_id', o.work_type_id ? String(o.work_type_id) : '', [['', '—'], ...workTypes.filter(w => w.active || w.id === o.work_type_id).map(w => [String(w.id), w.name])])),
+      field('Estimated value (AED, excl. VAT)', input('estimated_value', o.estimated_value ?? '', { type: 'number', min: 0, step: '0.01' })),
+      field('Expected to close by', input('expected_close', o.expected_close, { type: 'date' })),
+      field('Chance of winning (%)', input('probability', o.probability ?? 10, { type: 'number', min: 0, max: 100 }), { hint: 'Set automatically when the stage changes.' }),
+      field('Salesperson', select('owner_id', o.owner_id || '', peopleOptions())),
+      field('Notes', textarea('notes', o.notes, { rows: 2, maxlength: 2000 }), { full: true })),
+    h('div', { class: 'btn-row' },
+      h('button', { class: 'btn btn-primary', type: 'submit' }, 'Save'),
+      h('button', { class: 'btn btn-secondary', type: 'button', onclick: () => dlg.close() }, 'Cancel'))),
+  async data => {
+    if (!data.owner_id) data.owner_id = o.owner_id || state.user.id;
+    const oid = await rpc('save_opportunity', { p_id: o.id || null, p_data: data });
+    dlg.close();
+    toast('Saved');
+    if (o.id) render(); else location.hash = `#/crm/opportunities/${oid}`;
+  }));
+}
+
+async function moveStage(o, stage) {
+  if (stage === o.stage) return;
+  if (stage === 'lost') {
+    await lostReasonDialog(`Lost: ${o.title}`, data => rpc('set_opportunity_stage', { p_id: o.id, p_stage: 'lost', p_reason: Number(data.reason_id), p_note: data.note }));
+    return;
+  }
+  if (stage === 'won' && !confirmAction(`Mark "${o.title}" as won without a quotation? (To confirm a quotation, use Work confirmation instead.)`)) return;
+  try { await rpc('set_opportunity_stage', { p_id: o.id, p_stage: stage }); toast(`Moved to ${STAGE_LABEL[stage]}`); render(); } catch (err) { toast(err.message, true); }
+}
+
+async function viewOpportunities(params) {
+  const stage = params.stage ?? 'open';
+  const data = await rpc('list_opportunities', { p_q: params.q || null, p_stage: stage || null, p_owner: params.owner || null });
+  const setParam = paramSetter('#/crm/opportunities', { stage, ...params });
+  let timer;
+  const total = data.rows.reduce((t, o) => t + Number(o.estimated_value), 0);
+  const header = ['Opportunity', 'Customer', 'Service', 'Stage', 'Salesperson', 'Expected close', 'Value', 'Chance'];
+  const exportRows = data.rows.map(o => [o.title, o.customer_name, o.work_type || '', STAGE_LABEL[o.stage], o.owner_name || '', o.expected_close ? fmtDate(o.expected_close) : '', amount(o.estimated_value), `${o.probability}%`]);
+  return layout('crm-opportunities',
+    pageHead('Opportunities', `${data.rows.length} · ${money(total)}`, [
+      ...exportButtons('Opportunities', 'Opportunities', STAGE_LABEL[stage] || 'All', header, exportRows, [6]),
+      h('a', { class: 'btn btn-secondary', href: '#/crm/pipeline' }, 'Pipeline board'),
+      h('button', { class: 'btn btn-primary', onclick: () => opportunityDialog() }, '+ Opportunity'),
+    ]),
+    h('section', { class: 'card' },
+      h('div', { class: 'filters' },
+        input('q', params.q, { type: 'search', placeholder: 'Search…', 'aria-label': 'Search', oninput: e => { clearTimeout(timer); timer = setTimeout(() => setParam('q', e.target.value.trim()), 350); } }),
+        select('stage', stage, [['open', 'Open'], ['', 'All stages'], ...STAGES], { 'aria-label': 'Stage', onchange: e => setParam('stage', e.target.value || '') }),
+        select('owner', params.owner, [['', 'Everyone'], ['me', 'Mine']], { 'aria-label': 'Salesperson', onchange: e => setParam('owner', e.target.value) })),
+      data.rows.length ? h('div', { class: 'table-wrap' }, h('table', {},
+        h('thead', {}, h('tr', {}, h('th', {}, 'Opportunity'), h('th', {}, 'Stage'), h('th', { class: 'hide-sm' }, 'Salesperson'), h('th', { class: 'hide-sm' }, 'Close by'), h('th', { class: 'num' }, 'Value'))),
+        h('tbody', {}, data.rows.map(o => h('tr', {},
+          h('td', {}, h('a', { class: 'row-link', href: `#/crm/opportunities/${o.id}` }, o.title), h('div', { class: 'meta muted' }, [o.customer_name, o.work_type].filter(Boolean).join(' · '))),
+          h('td', {}, stageBadge(o.stage), o.stage === 'lost' && o.lost_reason && h('div', { class: 'meta muted' }, o.lost_reason)),
+          h('td', { class: 'hide-sm' }, o.owner_name || '—'),
+          h('td', { class: 'hide-sm' }, o.expected_close ? h('span', { class: o.stage !== 'won' && o.stage !== 'lost' && o.expected_close < data.today ? 'text-bad' : '' }, fmtDate(o.expected_close)) : '—'),
+          h('td', { class: 'num' }, money(o.estimated_value)))))))
+        : h('p', { class: 'empty' }, 'No opportunities here.')));
+}
+
+async function viewPipeline(params) {
+  const data = await rpc('list_opportunities', { p_stage: null, p_owner: params.owner || null });
+  const recentCut = addDays(data.today, -30);
+  const cols = STAGES.map(([k, label]) => ({ k, label, items: data.rows.filter(o => o.stage === k && (!['won', 'lost'].includes(k) || (o.closed_at || '').slice(0, 10) >= recentCut)) }));
+  const card = o => h('article', { class: 'pipe-card', draggable: 'true', 'data-id': String(o.id),
+    ondragstart: e => { e.dataTransfer.setData('text/plain', String(o.id)); e.currentTarget.classList.add('dragging'); },
+    ondragend: e => e.currentTarget.classList.remove('dragging') },
+    h('a', { class: 'row-link', href: `#/crm/opportunities/${o.id}` }, o.title),
+    h('div', { class: 'meta' }, o.customer_name),
+    h('div', { class: 'pipe-foot' }, h('strong', {}, money(o.estimated_value)), o.owner_name && h('span', { class: 'muted' }, o.owner_name.split(' ')[0])),
+    o.next_follow_up && h('div', { class: `meta ${o.next_follow_up < data.today ? 'text-bad' : ''}` }, `Follow up ${fmtDate(o.next_follow_up)}`),
+    h('select', { class: 'pipe-move', 'aria-label': `Move ${o.title}`, onchange: e => moveStage(o, e.target.value) },
+      STAGES.map(([k, label]) => h('option', { value: k, selected: k === o.stage }, label))));
+  return layout('crm-pipeline',
+    pageHead('Sales pipeline', 'Drag a card to another stage (or use its menu). Won and lost show the last 30 days.', [
+      select('owner', params.owner, [['', 'Everyone'], ['me', 'Mine']], { 'aria-label': 'Salesperson', onchange: e => { location.hash = '#/crm/pipeline' + (e.target.value ? '?owner=' + e.target.value : ''); } }),
+      h('button', { class: 'btn btn-primary', onclick: () => opportunityDialog() }, '+ Opportunity'),
+    ]),
+    h('div', { class: 'pipeline' }, cols.map(c => h('section', { class: `pipe-col stage-col-${c.k}`, 'data-stage': c.k,
+      ondragover: e => { e.preventDefault(); e.currentTarget.classList.add('drop'); },
+      ondragleave: e => e.currentTarget.classList.remove('drop'),
+      ondrop: e => {
+        e.preventDefault(); e.currentTarget.classList.remove('drop');
+        const o = data.rows.find(x => String(x.id) === e.dataTransfer.getData('text/plain'));
+        if (o) moveStage(o, c.k);
+      } },
+      h('header', {}, h('h2', {}, c.label), h('span', { class: 'muted' }, `${c.items.length} · ${money(c.items.reduce((t, o) => t + Number(o.estimated_value), 0))}`)),
+      c.items.map(card)))));
+}
+
+async function viewOpportunity(id) {
+  const [{ opportunity: o, today }] = await Promise.all([rpc('get_opportunity', { p_id: id }), loadUsers()]);
+  const open = !['won', 'lost'].includes(o.stage);
+  return layout('crm-opportunities',
+    pageHead(o.title, `${o.customer_name}${o.work_type ? ' · ' + o.work_type : ''}`, [
+      open && h('a', { class: 'btn btn-primary', href: `#/crm/quotations/new?customer=${o.customer_id}&opportunity=${o.id}` }, '+ Quotation'),
+      open && h('button', { class: 'btn btn-secondary', onclick: () => followUpDialog({ customer_id: o.customer_id, opportunity_id: o.id }) }, '+ Follow-up'),
+      h('button', { class: 'btn btn-secondary', onclick: () => opportunityDialog(o) }, 'Edit'),
+      open && h('button', { class: 'btn btn-danger', onclick: () => moveStage(o, 'lost') }, 'Mark lost'),
+      !open && h('button', { class: 'btn btn-secondary', onclick: () => moveStage(o, 'negotiation') }, 'Reopen'),
+      isManager() && h('button', { class: 'btn btn-danger', onclick: async () => {
+        if (!confirmAction('Delete this opportunity? Its quotations stay.')) return;
+        try { await rpc('delete_opportunity', { p_id: o.id }); toast('Deleted'); location.hash = '#/crm/opportunities'; } catch (err) { toast(err.message, true); }
+      } }, 'Delete'),
+    ], [h('a', { href: `#/customers/${o.customer_id}` }, `← ${o.customer_name}`), ' ', stageBadge(o.stage)]),
+    open && h('div', { class: 'stage-steps' }, STAGES.filter(([k]) => k !== 'lost').map(([k, label]) =>
+      h('button', { type: 'button', class: `stage-step${k === o.stage ? ' current' : ''}`, onclick: () => moveStage(o, k) }, label))),
+    h('dl', { class: 'pay-summary' },
+      h('div', {}, h('dt', {}, 'Estimated value'), h('dd', {}, money(o.estimated_value))),
+      h('div', {}, h('dt', {}, 'Chance'), h('dd', {}, `${o.probability}%`)),
+      h('div', { class: o.stage === 'won' ? 'is-paid' : o.stage === 'lost' ? 'is-overdue' : '' }, h('dt', {}, 'Stage'), h('dd', {}, STAGE_LABEL[o.stage]))),
+    h('section', { class: 'card' },
+      h('dl', { class: 'facts' }, [['Lead / customer', h('a', { href: `#/customers/${o.customer_id}` }, o.customer_name)], ['Salesperson', o.owner_name],
+        ['Expected close', o.expected_close && fmtDate(o.expected_close)], ['Job', o.task_id && h('a', { href: `#/tasks/${o.task_id}` }, o.task_title)],
+        ['Lost because', o.lost_reason && `${o.lost_reason}${o.lost_note ? ' - ' + o.lost_note : ''}`], ['Notes', o.notes]]
+        .filter(([, v]) => v).map(([k, v]) => [h('dt', {}, k), h('dd', {}, v)]))),
+    h('div', { class: 'grid two-col' },
+      h('section', { class: 'card' }, h('h2', {}, 'Quotations'),
+        o.quotations.length ? h('ul', { class: 'list' }, o.quotations.map(q => h('li', {},
+          h('div', { class: 'grow' }, h('a', { class: 'row-link', href: `#/crm/quotations/${q.id}` }, q.number), h('div', { class: 'meta' }, fmtDate(q.issue_date))),
+          h('div', { class: 'badge-stack' }, h('strong', {}, money(q.total)), quoteBadge(q, today)))))
+          : h('p', { class: 'empty' }, 'No quotation yet.')),
+      h('section', { class: 'card' }, h('h2', {}, 'History'),
+        o.activities.length ? h('ul', { class: 'list' }, o.activities.map(a => h('li', { class: a.done ? 'done' : '' },
+          h('span', { class: 'kind-icon' }, icon(a.kind)),
+          h('div', { class: 'grow' }, h('div', { class: 'body' }, a.body),
+            h('div', { class: 'meta' }, a.kind === 'follow_up' ? `Follow-up for ${a.assignee_name || a.user_name} · due ${fmtDate(a.due_at)}` : `${a.user_name || ''} · ${fmtDate(a.created_at, true)}`)))))
+          : h('p', { class: 'empty' }, 'Nothing yet.'))));
+}
+
+// ---------- quotations ----------
+
+function quotationForm(q, customers, opportunities, onSubmit, cancelHref) {
+  const lines = salesLinesEditor(q.lines, { label: 'Services and fees (AED)', placeholder: 'e.g. Customs clearance per container' });
+  const custSel = select('customer_id', q.customer_id ? String(q.customer_id) : '', [['', 'Pick a lead or customer…'], ...customers.map(c => [String(c.id), c.name])], { required: true });
+  const oppSel = select('opportunity_id', q.opportunity_id ? String(q.opportunity_id) : '', []);
+  const fillOpps = () => {
+    const list = opportunities.filter(o => String(o.customer_id) === custSel.value && (!['won', 'lost'].includes(o.stage) || o.id === q.opportunity_id));
+    oppSel.replaceChildren(h('option', { value: '' }, list.length ? 'None' : 'None (a new one is not needed)'), ...list.map(o => h('option', { value: String(o.id) }, o.title)));
+    oppSel.value = q.opportunity_id && list.some(o => o.id === q.opportunity_id) ? String(q.opportunity_id) : (list.length === 1 ? String(list[0].id) : '');
+  };
+  custSel.addEventListener('change', fillOpps);
+  fillOpps();
+  return handleForm(h('form', { class: 'form' },
+    h('div', { class: 'form-grid' },
+      field('To (lead or customer)', custSel),
+      field('Opportunity', oppSel, { hint: 'Sending it moves the opportunity to "Quotation sent".' }),
+      field('Subject', input('subject', q.subject, { required: true, maxlength: 200, placeholder: 'e.g. Customs clearance of 40ft containers at Jebel Ali' }), { full: true }),
+      field('Attention (contact person)', input('attention', q.attention, { maxlength: 200 })),
+      field('Date', input('issue_date', q.issue_date || localToday(), { type: 'date', required: true })),
+      field('Valid until', input('valid_until', q.valid_until, { type: 'date' }), { hint: 'Empty: the standard validity from Company settings.' })),
+    lines.el,
+    field('Notes (optional)', textarea('notes', q.notes, { rows: 2, maxlength: 2000, placeholder: 'Scope, exclusions, assumptions' })),
+    field('Terms and conditions', textarea('terms', q.terms, { rows: 3, maxlength: 3000 }), { hint: q.id ? '' : 'Empty: the standard terms from Company settings.' }),
+    h('div', { class: 'btn-row' },
+      h('button', { class: 'btn btn-primary', type: 'submit' }, q.id ? 'Save changes' : 'Save as draft'),
+      h('a', { class: 'btn btn-secondary', href: cancelHref }, 'Cancel'))),
+  data => { data.lines = lines.read(); return onSubmit(data); });
+}
+
+async function viewQuotationNew(params) {
+  const [customers, opps] = await Promise.all([rpc('customer_options'), rpc('list_opportunities', {})]);
+  const opp = opps.rows.find(o => String(o.id) === String(params.opportunity));
+  const back = opp ? `#/crm/opportunities/${opp.id}` : '#/crm/quotations';
+  return layout('crm-quotations', pageHead('New quotation', null, null, h('a', { href: back }, '← Back')),
+    h('section', { class: 'card' }, quotationForm({ customer_id: Number(params.customer) || (opp && opp.customer_id) || null, opportunity_id: opp ? opp.id : null,
+      subject: opp ? opp.title : '' }, customers.filter(c => c.status !== 'inactive'), opps.rows, async data => {
+      const qid = await rpc('save_quotation', { p_id: null, p_data: data });
+      toast('Draft saved. Check it, then email it.');
+      location.hash = `#/crm/quotations/${qid}`;
+    }, back)));
+}
+
+async function viewQuotationEdit(id) {
+  const [{ quotation: q }, customers, opps] = await Promise.all([rpc('get_quotation', { p_id: id }), rpc('customer_options'), rpc('list_opportunities', {})]);
+  return layout('crm-quotations', pageHead(`Edit ${q.number}`, q.customer_name, null, h('a', { href: `#/crm/quotations/${id}` }, '← Back')),
+    h('section', { class: 'card' }, quotationForm(q, customers, opps.rows, async data => {
+      await rpc('save_quotation', { p_id: id, p_data: data });
+      toast('Saved');
+      location.hash = `#/crm/quotations/${id}`;
+    }, `#/crm/quotations/${id}`)));
+}
+
+const quotationDoc = q => ({ ...q, kind: 'quotation', amount_paid: 0 });
+
+function quotationEmail(q) {
+  const sup = q.supplier || {};
+  composeEmail({
+    title: `Email ${q.number}`,
+    recipients: q.recipients,
+    to: q.sent_to || q.recipients[0] || '',
+    subject: `Quotation ${q.number}: ${q.subject}`,
+    body: [`Dear ${q.attention || q.customer_name},`, '', `Thank you for your enquiry. Please find attached our quotation ${q.number} for ${q.subject}.`, '',
+      `Total: ${money(q.total)} (including VAT of ${money(q.vat_total)})`, q.valid_until ? `Valid until: ${fmtDate(q.valid_until)}` : null, '',
+      'To go ahead, simply reply to confirm, or send us your LPO. Please let us know if you have any questions.', '',
+      'Kind regards,', state.user.name, sup.legal_name, sup.phone].filter(l => typeof l === 'string').join('\n'),
+    attachment: { label: `Download ${q.number}.pdf`, download: () => { try { buildInvoicePdf(quotationDoc(q)).save(`${q.number}.pdf`); } catch (err) { toast(err.message, true); } } },
+    onSent: async to => { await rpc('mark_quotation_sent', { p_id: q.id, p_to: to }); toast(`${q.number} marked as sent`); render(); },
+  });
+}
+
+async function confirmWorkDialog(q) {
+  await loadUsers();
+  const taskBox = h('input', { type: 'checkbox', name: 'create_task', checked: true });
+  const taskFields = h('div', { class: 'form-grid' },
+    field('Assign the job to', select('assigned_to', '', [['', 'Unassigned'], ...state.users.filter(u => u.active && u.role !== 'employee').map(u => [u.id, u.name])])),
+    field('Job due by', input('due_date', '', { type: 'date' })));
+  taskBox.addEventListener('change', () => { taskFields.hidden = !taskBox.checked; });
+  const method = select('accept_method', 'email', Object.entries(ACCEPT_METHOD));
+  const refField = field('Reference (optional)', input('accept_reference', '', { maxlength: 100, placeholder: 'LPO no., email date…' }));
+  method.addEventListener('change', () => { refField.querySelector('label').textContent = method.value === 'lpo' ? 'LPO number' : 'Reference (optional)'; });
+  const dlg = openDialog(`Confirm work: ${q.number}`, handleForm(h('form', { class: 'form' },
+    h('p', { class: 'muted' }, `${q.customer_name} accepted ${q.subject} for ${money(q.total)}.`),
+    h('div', { class: 'form-grid' },
+      field('Accepted on', input('accepted_on', localToday(), { type: 'date', max: localToday(), required: true })),
+      field('How', method),
+      refField,
+      field('Accepted by (their name)', input('accepted_by', q.attention || '', { maxlength: 200 })),
+      field('Note (optional)', textarea('accept_note', '', { rows: 2, maxlength: 1000 }), { full: true })),
+    h('label', { class: 'check' }, taskBox, 'Create the job (task) for operations'),
+    taskFields,
+    h('label', { class: 'check' }, h('input', { type: 'checkbox', name: 'create_proforma', checked: true }), 'Create a proforma invoice from the quotation (draft, to check and send)'),
+    h('div', { class: 'btn-row' },
+      h('button', { class: 'btn btn-primary', type: 'submit' }, 'Confirm work'),
+      h('button', { class: 'btn btn-secondary', type: 'button', onclick: () => dlg.close() }, 'Cancel'))),
+  async data => {
+    const r = await rpc('confirm_work', { p_id: q.id, p_data: data });
+    dlg.close();
+    toast(`Work confirmed${r.task_id ? ', job created' : ''}${r.proforma_id ? ', proforma drafted' : ''}`);
+    render();
+  }));
+}
+
+async function viewQuotation(id) {
+  const { quotation: q, today } = await rpc('get_quotation', { p_id: id });
+  const act = (fn, args, msg) => async () => { try { await rpc(fn, args); toast(msg); render(); } catch (err) { toast(err.message, true); } };
+  const live = ['draft', 'sent'].includes(q.status);
+  const history = [`Created ${fmtDate(q.created_at, true)}${q.created_by_name ? ' by ' + q.created_by_name : ''}`,
+    q.sent_at && `Sent to ${q.sent_to || 'the customer'} ${fmtDate(q.sent_at, true)}`].filter(Boolean).join(' · ');
+  return layout('crm-quotations',
+    pageHead(q.number, history, [
+      h('button', { class: 'btn btn-secondary', onclick: () => { try { buildInvoicePdf(quotationDoc(q)).save(`${q.number}.pdf`); } catch (err) { toast(err.message, true); } } }, icon('download'), 'PDF'),
+      live && h('button', { class: 'btn btn-primary', onclick: () => quotationEmail(q) }, q.sent_at ? 'Email again' : 'Email to customer'),
+      q.status === 'draft' && h('a', { class: 'btn btn-secondary', href: `#/crm/quotations/${q.id}/edit` }, 'Edit'),
+      ['sent', 'rejected'].includes(q.status) && h('button', { class: 'btn btn-secondary', onclick: async () => {
+        try { const rid = await rpc('revise_quotation', { p_id: q.id }); toast('Revision created as a draft'); location.hash = `#/crm/quotations/${rid}/edit`; } catch (err) { toast(err.message, true); }
+      } }, 'Revise fees'),
+      live && isManager() && h('button', { class: 'btn btn-primary', onclick: () => confirmWorkDialog(q) }, 'Confirm work'),
+      q.status === 'sent' && h('button', { class: 'btn btn-danger', onclick: () => {
+        const close = h('label', { class: 'check' }, h('input', { type: 'checkbox', name: 'close', checked: true }), 'Also close the opportunity as lost');
+        lostReasonDialog(`Rejected: ${q.number}`, data => rpc('reject_quotation', { p_id: q.id, p_reason: Number(data.reason_id), p_note: data.note, p_close_opportunity: !!data.close }),
+          q.opportunity_id ? close : null);
+      } }, 'Rejected'),
+      ['draft', 'sent', 'rejected'].includes(q.status) && h('button', { class: 'btn btn-danger', onclick: () => { if (confirmAction(`Cancel ${q.number}?`)) act('cancel_quotation', { p_id: q.id }, 'Cancelled')(); } }, 'Cancel'),
+    ], [h('a', { href: q.opportunity_id ? `#/crm/opportunities/${q.opportunity_id}` : `#/customers/${q.customer_id}` }, `← ${q.opportunity_title || q.customer_name}`), ' ', quoteBadge(q, today)]),
+    q.status === 'draft' && h('p', { class: 'notice' }, 'Draft: check it, then click "Email to customer". Once sent it can\'t be changed; to negotiate, use "Revise fees".'),
+    q.status === 'sent' && !isManager() && h('p', { class: 'notice' }, 'When the customer accepts, ask a manager to click "Confirm work": it creates the job and the proforma invoice.'),
+    q.status === 'accepted' && h('section', { class: 'card confirm-card' }, h('h2', {}, 'Work confirmed'),
+      h('dl', { class: 'facts' }, [['Accepted on', fmtDate(q.accepted_on)], ['How', ACCEPT_METHOD[q.accept_method]], ['Reference', q.accept_reference],
+        ['Accepted by', q.accepted_by], ['Confirmed by', q.confirmed_by_name && `${q.confirmed_by_name}, ${fmtDate(q.confirmed_at, true)}`],
+        ['Job', q.task_id && h('a', { href: `#/tasks/${q.task_id}` }, q.task_title)], ['Proforma', q.proforma_id && h('a', { href: `#/invoices/${q.proforma_id}` }, q.proforma_number)],
+        ['Note', q.accept_note]].filter(([, v]) => v).map(([k, v]) => [h('dt', {}, k), h('dd', {}, v)]))),
+    q.status === 'rejected' && h('p', { class: 'notice' }, `Rejected: ${q.reject_reason}${q.reject_note ? ' - ' + q.reject_note : ''}. You can still revise the fees and send it again.`),
+    q.revisions.length > 1 && h('section', { class: 'card' }, h('h2', {}, 'Revisions'),
+      h('ul', { class: 'list' }, q.revisions.map(r => h('li', {},
+        h('div', { class: 'grow' }, r.id === q.id ? h('strong', {}, r.number) : h('a', { class: 'row-link', href: `#/crm/quotations/${r.id}` }, r.number),
+          h('div', { class: 'meta' }, fmtDate(r.issue_date))),
+        h('div', { class: 'badge-stack' }, h('strong', {}, money(r.total)), quoteBadge(r, today)))))),
+    h('section', { class: 'card' }, invoiceDocument(quotationDoc(q))));
+}
+
+async function viewQuotations(params) {
+  const data = await rpc('list_quotations', { p_q: params.q || null, p_status: params.status || null, p_page: Number(params.page) || 1 });
+  const setParam = paramSetter('#/crm/quotations', params);
+  let timer;
+  return layout('crm-quotations',
+    pageHead('Quotations', 'Service proposals and fee negotiation.', [h('a', { class: 'btn btn-primary', href: '#/crm/quotations/new' }, '+ Quotation')]),
+    h('section', { class: 'card' },
+      h('div', { class: 'filters' },
+        input('q', params.q, { type: 'search', placeholder: 'Search number, customer or subject…', 'aria-label': 'Search', oninput: e => { clearTimeout(timer); timer = setTimeout(() => setParam('q', e.target.value.trim()), 350); } }),
+        select('status', params.status, [['', 'Any status'], ['draft', 'Draft'], ['sent', 'Awaiting reply'], ['expired', 'Expired'], ['accepted', 'Accepted'], ['rejected', 'Rejected'], ['cancelled', 'Cancelled']],
+          { 'aria-label': 'Status', onchange: e => setParam('status', e.target.value) })),
+      data.quotations.length ? h('div', { class: 'table-wrap' }, h('table', {},
+        h('thead', {}, h('tr', {}, h('th', {}, 'Number'), h('th', {}, 'To'), h('th', { class: 'hide-sm' }, 'Subject'), h('th', { class: 'hide-sm' }, 'Valid until'), h('th', { class: 'num' }, 'Total'), h('th', {}, 'Status'))),
+        h('tbody', {}, data.quotations.map(q => h('tr', {},
+          h('td', {}, h('a', { class: 'row-link', href: `#/crm/quotations/${q.id}` }, q.number), h('div', { class: 'meta muted' }, fmtDate(q.issue_date))),
+          h('td', {}, h('a', { href: `#/customers/${q.customer_id}` }, q.customer_name)),
+          h('td', { class: 'hide-sm' }, q.subject),
+          h('td', { class: 'hide-sm' }, q.valid_until ? fmtDate(q.valid_until) : '—'),
+          h('td', { class: 'num' }, money(q.total)),
+          h('td', {}, quoteBadge(q, data.today)))))))
+        : h('p', { class: 'empty' }, params.q || params.status ? 'Nothing matches.' : 'No quotations yet.'),
+      listPager(data, setParam)));
+}
+
+// ---------- work confirmation ----------
+
+async function viewConfirmations() {
+  const [awaiting, accepted] = await Promise.all([rpc('list_quotations', { p_status: 'sent' }), rpc('list_quotations', { p_status: 'accepted' })]);
+  const expired = await rpc('list_quotations', { p_status: 'expired' });
+  const rows = (list, extra) => list.quotations.length ? h('ul', { class: 'list' }, list.quotations.map(q => h('li', {},
+    h('div', { class: 'grow' }, h('a', { class: 'row-link', href: `#/crm/quotations/${q.id}` }, `${q.number} · ${q.customer_name}`), h('div', { class: 'meta' }, `${q.subject} · ${extra(q)}`)),
+    h('div', { class: 'badge-stack' }, h('strong', {}, money(q.total)), quoteBadge(q, list.today)))))
+    : h('p', { class: 'empty' }, 'None.');
+  return layout('crm-confirmations',
+    pageHead('Work confirmation', 'Quotations waiting for the customer\'s answer, and work they have confirmed.'),
+    h('p', { class: 'notice' }, 'When a customer accepts, open the quotation and click "Confirm work" (managers): it records how they accepted (email, signed quotation, LPO…), wins the opportunity, makes the lead a customer, and creates the job for operations and a draft proforma invoice.'),
+    h('section', { class: 'card' }, h('h2', {}, `Awaiting the customer (${awaiting.total})`), rows(awaiting, q => `sent ${fmtDate(q.sent_at)}${q.valid_until ? ', valid until ' + fmtDate(q.valid_until) : ''}`)),
+    expired.total > 0 && h('section', { class: 'card' }, h('h2', {}, `Expired without an answer (${expired.total})`), rows(expired, q => `expired ${fmtDate(q.valid_until)} · follow up or revise`)),
+    h('section', { class: 'card' }, h('h2', {}, 'Confirmed'), rows(accepted, q => `confirmed ${fmtDate(q.accepted_on)}`)));
+}
+
+// ---------- lost leads ----------
+
+async function viewLost(params) {
+  const t = localToday();
+  const from = params.from || `${t.slice(0, 4)}-01-01`;
+  const to = params.to || t;
+  const d = await rpc('list_lost', { p_from: from, p_to: to });
+  const go = (f, t2) => { location.hash = `#/crm/lost?from=${f}&to=${t2}`; };
+  const totalCount = d.by_reason.reduce((s, r) => s + Number(r.count), 0) || 1;
+  return layout('crm-lost',
+    pageHead('Lost leads', `${fmtDate(d.from)} – ${fmtDate(d.to)}`),
+    h('div', { class: 'filters report-dates' },
+      input('from', from, { type: 'date', 'aria-label': 'From', onchange: e => go(e.target.value, to) }),
+      input('to', to, { type: 'date', 'aria-label': 'To', onchange: e => go(from, e.target.value) }),
+      periodPresets(from, to, go)),
+    h('section', { class: 'card' }, h('h2', {}, 'Why we lose business'),
+      d.by_reason.length ? h('ul', { class: 'bars' }, d.by_reason.map(r => h('li', {},
+        h('div', { class: 'bar-label' }, h('span', {}, r.reason), h('span', { class: 'muted' }, `${r.count} · ${money(r.value)}`)),
+        h('div', { class: 'bar' }, h('span', { class: 'bar-fill stage-lost', style: `width:${Math.round(r.count / totalCount * 100)}%` })))))
+        : h('p', { class: 'empty' }, 'No lost opportunities in this period.')),
+    h('div', { class: 'grid two-col' },
+      h('section', { class: 'card' }, h('h2', {}, `Lost opportunities (${d.opportunities.length})`),
+        d.opportunities.length ? h('ul', { class: 'list' }, d.opportunities.map(o => h('li', {},
+          h('div', { class: 'grow' }, h('a', { class: 'row-link', href: `#/crm/opportunities/${o.id}` }, o.title),
+            h('div', { class: 'meta' }, `${o.customer_name} · ${o.reason || 'No reason'}${o.lost_note ? ' - ' + o.lost_note : ''} · ${fmtDate(o.closed_at)}${o.owner_name ? ' · ' + o.owner_name : ''}`)),
+          h('strong', {}, money(o.estimated_value)))))
+          : h('p', { class: 'empty' }, 'None.')),
+      h('section', { class: 'card' }, h('h2', {}, `Lost leads (${d.leads.length})`),
+        d.leads.length ? h('ul', { class: 'list' }, d.leads.map(l => h('li', {},
+          h('div', { class: 'grow' }, h('a', { class: 'row-link', href: `#/customers/${l.id}` }, l.name),
+            h('div', { class: 'meta' }, `${l.reason || 'No reason'}${l.lost_note ? ' - ' + l.lost_note : ''} · ${fmtDate(l.lost_at)}${l.source ? ' · ' + l.source : ''}`)),
+          h('button', { class: 'btn btn-secondary btn-sm', onclick: async () => {
+            try { await rpc('set_lead_lost', { p_customer: l.id, p_lost: false }); toast('Lead reopened'); render(); } catch (err) { toast(err.message, true); }
+          } }, 'Reopen'))))
+          : h('p', { class: 'empty' }, 'None.'))));
+}
+
+// ---------- CRM reports ----------
+
+async function viewCrmReports(params) {
+  const t = localToday();
+  const from = params.from || `${t.slice(0, 4)}-01-01`;
+  const to = params.to || t;
+  const r = await rpc('crm_report', { p_from: from, p_to: to });
+  const go = (f, t2) => { location.hash = `#/crm/reports?from=${f}&to=${t2}`; };
+  const pct = (a, b) => (Number(b) ? `${Math.round(Number(a) / Number(b) * 100)}%` : '—');
+  const fn = r.funnel;
+  const subtitle = `${fmtDate(r.from)} – ${fmtDate(r.to)}`;
+  const personHeader = ['Salesperson', 'Leads', 'Opportunities', 'Quotations sent', 'Won', 'Won value', 'Lost', 'Win rate', 'Open pipeline', 'Activities logged', 'Overdue follow-ups'];
+  const personRows = r.by_person.map(p => [p.name, p.leads, p.opportunities, p.quotations, p.won, amount(p.won_value), p.lost, pct(p.won, p.won + p.lost), amount(p.open_value), p.activities, p.overdue_follow_ups]);
+  const sourceHeader = ['Source', 'Leads', 'Converted', 'Lost', 'Conversion', 'Won value'];
+  const sourceRows = r.by_source.map(s => [s.source, s.leads, s.converted, s.lost, pct(s.converted, s.leads), amount(s.won_value)]);
+  const serviceHeader = ['Service', 'Opportunities', 'Won', 'Lost', 'Won value'];
+  const serviceRows = r.by_service.map(s => [s.service, s.opportunities, s.won, s.lost, amount(s.won_value)]);
+  const table = (header, rows, numFrom) => rows.length ? h('div', { class: 'table-wrap' }, h('table', { class: 'report' },
+    h('thead', {}, h('tr', {}, header.map((x, i) => h('th', { class: i >= numFrom ? 'num' : '' }, x)))),
+    h('tbody', {}, rows.map(row => h('tr', {}, row.map((c, i) => h('td', { class: i >= numFrom ? 'num' : '' }, c)))))))
+    : h('p', { class: 'empty' }, 'Nothing in this period.');
+  const step = (label, n, sub) => h('div', { class: 'funnel-step' }, h('div', { class: 'value' }, n), h('div', { class: 'label' }, label), sub && h('div', { class: 'meta' }, sub));
+  return layout('crm-reports',
+    pageHead('CRM reports', subtitle, exportButtons(`CRM-salespeople-${r.from}-to-${r.to}`, 'Salesperson performance', subtitle, personHeader, personRows, [1, 2, 3, 4, 5, 6, 8, 9, 10])),
+    h('div', { class: 'filters report-dates' },
+      input('from', from, { type: 'date', 'aria-label': 'From', onchange: e => go(e.target.value, to) }),
+      input('to', to, { type: 'date', 'aria-label': 'To', onchange: e => go(from, e.target.value) }),
+      periodPresets(from, to, go)),
+    h('section', { class: 'card' }, h('h2', {}, 'Conversion'),
+      h('div', { class: 'funnel' },
+        step('New leads', fn.leads),
+        step('Opportunities', fn.opportunities),
+        step('Quotations sent', fn.quotations, money(fn.quotations_value)),
+        step('Won', fn.won, money(fn.won_value)),
+        step('Lost', fn.lost)),
+      h('dl', { class: 'pay-summary' },
+        h('div', {}, h('dt', {}, 'Leads converted to customers'), h('dd', {}, `${pct(fn.leads_converted, fn.leads)} (${fn.leads_converted} of ${fn.leads})`)),
+        h('div', {}, h('dt', {}, 'Win rate (won ÷ closed)'), h('dd', {}, pct(fn.won, fn.won + fn.lost))),
+        h('div', {}, h('dt', {}, 'Quotation success (won ÷ quotations)'), h('dd', {}, pct(fn.won, fn.quotations))))),
+    h('section', { class: 'card' }, h('h2', {}, 'Salesperson performance'), table(personHeader, personRows, 1)),
+    h('div', { class: 'grid two-col' },
+      h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Lead sources'),
+        h('div', { class: 'btn-row' }, exportButtons(`CRM-sources-${r.from}-to-${r.to}`, 'Lead sources', subtitle, sourceHeader, sourceRows, [1, 2, 3, 5]))),
+        table(sourceHeader, sourceRows, 1)),
+      h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'By service'),
+        h('div', { class: 'btn-row' }, exportButtons(`CRM-services-${r.from}-to-${r.to}`, 'Opportunities by service', subtitle, serviceHeader, serviceRows, [1, 2, 3, 4]))),
+        table(serviceHeader, serviceRows, 1))),
+    h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Lost reasons'), h('a', { class: 'btn btn-secondary btn-sm', href: `#/crm/lost?from=${r.from}&to=${r.to}` }, 'Lost leads')),
+      table(['Reason', 'Opportunities', 'Value'], r.lost_reasons.map(x => [x.reason, x.count, amount(x.value)]), 1)));
+}
+
+// ---------- on the customer's page ----------
+
+async function customerSalesCards(c) {
+  const s = await rpc('customer_sales', { p_customer: c.id });
+  const today = localToday();
+  return [
+    s.lost && h('p', { class: 'notice' }, `Lost lead: ${s.lost.reason}${s.lost.note ? ' - ' + s.lost.note : ''} (${fmtDate(s.lost.at)}). `,
+      h('button', { class: 'btn btn-secondary btn-sm', onclick: async () => { try { await rpc('set_lead_lost', { p_customer: c.id, p_lost: false }); toast('Lead reopened'); render(); } catch (err) { toast(err.message, true); } } }, 'Reopen')),
+    h('div', { class: 'grid two-col' },
+      h('section', { class: 'card' },
+        h('div', { class: 'card-head' }, h('h2', {}, 'Opportunities'), h('button', { class: 'btn btn-secondary btn-sm', onclick: () => opportunityDialog({ customer_id: c.id }) }, '+ Opportunity')),
+        s.opportunities.length ? h('ul', { class: 'list' }, s.opportunities.map(o => h('li', {},
+          h('div', { class: 'grow' }, h('a', { class: 'row-link', href: `#/crm/opportunities/${o.id}` }, o.title), h('div', { class: 'meta' }, [o.owner_name, o.expected_close && `close by ${fmtDate(o.expected_close)}`].filter(Boolean).join(' · '))),
+          h('div', { class: 'badge-stack' }, h('strong', {}, money(o.estimated_value)), stageBadge(o.stage)))))
+          : h('p', { class: 'empty' }, 'None yet.')),
+      h('section', { class: 'card' },
+        h('div', { class: 'card-head' }, h('h2', {}, 'Quotations'), h('a', { class: 'btn btn-secondary btn-sm', href: `#/crm/quotations/new?customer=${c.id}` }, '+ Quotation')),
+        s.quotations.length ? h('ul', { class: 'list' }, s.quotations.map(q => h('li', {},
+          h('div', { class: 'grow' }, h('a', { class: 'row-link', href: `#/crm/quotations/${q.id}` }, q.number), h('div', { class: 'meta' }, `${q.subject} · ${fmtDate(q.issue_date)}`)),
+          h('div', { class: 'badge-stack' }, h('strong', {}, money(q.total)), quoteBadge(q, today)))))
+          : h('p', { class: 'empty' }, 'None yet.'))),
+  ];
+}
+
+function lostReasonsCard(reasons, refresh) {
+  const edit = r => {
+    const dlg = openDialog(r.id ? `Edit "${r.name}"` : 'Add lost reason', handleForm(h('form', { class: 'form' },
+      field('Reason', input('name', r.name, { required: true, maxlength: 100 })),
+      r.id && h('label', { class: 'check' }, h('input', { type: 'checkbox', name: 'active', checked: r.active }), 'In use'),
+      h('div', { class: 'btn-row' }, h('button', { class: 'btn btn-primary', type: 'submit' }, 'Save'), h('button', { class: 'btn btn-secondary', type: 'button', onclick: () => dlg.close() }, 'Cancel'))),
+    async data => { await rpc('save_lost_reason', { p_id: r.id || null, p_name: data.name, p_active: r.id ? data.active : true }); dlg.close(); toast('Saved'); refresh(); }));
+  };
+  return h('section', { class: 'card' },
+    h('div', { class: 'card-head' }, h('h2', {}, 'Lost reasons'), h('button', { class: 'btn btn-secondary btn-sm', onclick: () => edit({}) }, '+ Add reason')),
+    h('p', { class: 'muted' }, 'Picked when a lead, opportunity or quotation is lost; reported in CRM reports.'),
+    h('ul', { class: 'list' }, reasons.map(r => h('li', { class: r.active ? '' : 'done' },
+      h('div', { class: 'grow' }, h('div', { class: 'body' }, r.name)),
+      !r.active && h('span', { class: 'badge badge-inactive' }, 'Switched off'),
+      h('button', { class: 'btn btn-secondary btn-sm', onclick: () => edit(r) }, 'Edit')))));
+}
+
 // ---------- users (admin) ----------
 
 function userDialog(u, refresh) {
@@ -5681,6 +6375,20 @@ async function render() {
       else if (path === '/finance/supplier-payments/new') view = await viewSupplierPaymentNew(params);
       else if ((m = path.match(/^\/finance\/supplier-payments\/(\d+)$/))) view = await viewSupplierPayment(Number(m[1]));
       else if (path === '/finance/vat') view = await viewVat(params);
+      else if (path === '/crm') view = await viewCrmDashboard();
+      else if (path === '/crm/leads') view = await viewLeads(params);
+      else if (path === '/crm/contacts') view = await viewContactsDirectory(params);
+      else if (path === '/crm/follow-ups') view = await viewFollowUps(params);
+      else if (path === '/crm/opportunities') view = await viewOpportunities(params);
+      else if ((m = path.match(/^\/crm\/opportunities\/(\d+)$/))) view = await viewOpportunity(Number(m[1]));
+      else if (path === '/crm/pipeline') view = await viewPipeline(params);
+      else if (path === '/crm/quotations') view = await viewQuotations(params);
+      else if (path === '/crm/quotations/new') view = await viewQuotationNew(params);
+      else if ((m = path.match(/^\/crm\/quotations\/(\d+)$/))) view = await viewQuotation(Number(m[1]));
+      else if ((m = path.match(/^\/crm\/quotations\/(\d+)\/edit$/))) view = await viewQuotationEdit(Number(m[1]));
+      else if (path === '/crm/confirmations') view = await viewConfirmations();
+      else if (path === '/crm/lost') view = await viewLost(params);
+      else if (path === '/crm/reports') view = await viewCrmReports(params);
       else if (path === '/finance/receipts') view = await viewReceipts(params);
       else if (path === '/finance/receipts/new') view = await viewReceiptNew(params);
       else if ((m = path.match(/^\/finance\/receipts\/(\d+)$/))) view = await viewReceipt(Number(m[1]));
