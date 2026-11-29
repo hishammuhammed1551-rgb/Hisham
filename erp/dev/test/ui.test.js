@@ -37,7 +37,8 @@ after(async () => {
 });
 
 async function newPage(errors, viewport = { width: 1300, height: 860 }, contextOptions = {}) {
-  const ctx = await browser.newContext({ viewport, acceptDownloads: true, ...contextOptions });
+  // The office's time zone, as the database uses for "today" (otherwise dates disagree around midnight UTC).
+  const ctx = await browser.newContext({ viewport, acceptDownloads: true, timezoneId: 'Asia/Dubai', ...contextOptions });
   const page = await ctx.newPage();
   page.on('pageerror', e => errors.push(e.message));
   page.on('console', m => {
