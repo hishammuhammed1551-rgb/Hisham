@@ -809,6 +809,122 @@ create table if not exists public.schedule_postings (
   unique (schedule_id, period)
 );
 
+-- -------------------------------------------------------------------------------------
+-- CRM: lost reasons, opportunities (sales pipeline), quotations with revisions,
+-- work confirmation, follow-ups assigned to people
+-- -------------------------------------------------------------------------------------
+
+-- Why business was lost (editable list).
+create table if not exists public.lost_reasons (
+  id         bigint generated always as identity primary key,
+  name       text not null check (char_length(btrim(name)) between 1 and 100),
+  active     boolean not null default true,
+  created_at timestamptz not null default now()
+);
+create unique index if not exists lost_reasons_name_key on public.lost_reasons (lower(name));
+insert into public.lost_reasons (name)
+select x from unnest(array['Price too high', 'Went with a competitor', 'No response from customer', 'Service we don''t offer',
+                           'Postponed / timing', 'Customer did it themselves', 'Other']) x
+where not exists (select 1 from public.lost_reasons);
+
+-- A lead that won't go ahead is marked lost (with a reason) rather than deleted, so it can be reported on and reopened.
+alter table public.customers add column if not exists lost_at timestamptz;
+alter table public.customers add column if not exists lost_reason_id bigint references public.lost_reasons (id) on delete set null;
+alter table public.customers add column if not exists lost_note text check (char_length(lost_note) <= 1000);
+
+-- Opportunities: a potential job for a lead or customer, moving through the sales pipeline.
+-- stage: new -> contacted -> quotation -> negotiation -> won / lost
+create table if not exists public.opportunities (
+  id              bigint generated always as identity primary key,
+  customer_id     bigint not null references public.customers (id) on delete cascade,
+  title           text not null check (char_length(btrim(title)) between 1 and 200),
+  work_type_id    bigint references public.work_types (id) on delete set null,
+  estimated_value numeric(14, 2) not null default 0 check (estimated_value >= 0),
+  probability     int not null default 10 check (probability between 0 and 100),
+  stage           text not null default 'new' check (stage in ('new', 'contacted', 'quotation', 'negotiation', 'won', 'lost')),
+  expected_close  date,
+  owner_id        uuid references public.profiles (id) on delete set null,
+  notes           text check (char_length(notes) <= 2000),
+  lost_reason_id  bigint references public.lost_reasons (id) on delete set null,
+  lost_note       text check (char_length(lost_note) <= 1000),
+  closed_at       timestamptz,
+  task_id         bigint references public.tasks (id) on delete set null,
+  created_by      uuid references public.profiles (id) on delete set null,
+  created_at      timestamptz not null default now(),
+  updated_at      timestamptz not null default now()
+);
+create index if not exists opportunities_customer_idx on public.opportunities (customer_id);
+create index if not exists opportunities_stage_idx on public.opportunities (stage);
+
+-- Follow-ups (and other activity) can be about an opportunity, and given to someone other than the writer.
+alter table public.activities add column if not exists opportunity_id bigint references public.opportunities (id) on delete set null;
+alter table public.activities add column if not exists assigned_to uuid references public.profiles (id) on delete set null;
+update public.activities set assigned_to = user_id where kind = 'follow_up' and assigned_to is null and user_id is not null;
+
+-- Quotations: a fee proposal to a lead or customer. A revision (fee negotiation) is a new row with the same
+-- base number and revision + 1; the earlier one becomes "superseded". Accepting one is the work confirmation.
+create table if not exists public.quotations (
+  id               bigint generated always as identity primary key,
+  base_number      text not null,
+  revision         int not null default 0,
+  number           text not null unique,
+  customer_id      bigint not null references public.customers (id) on delete cascade,
+  opportunity_id   bigint references public.opportunities (id) on delete set null,
+  issue_date       date not null,
+  valid_until      date,
+  subject          text not null check (char_length(btrim(subject)) between 1 and 200),
+  status           text not null default 'draft' check (status in ('draft', 'sent', 'accepted', 'rejected', 'superseded', 'cancelled')),
+  customer_name    text not null,
+  customer_address text,
+  customer_trn     text,
+  customer_email   text,
+  attention        text check (char_length(attention) <= 200),
+  supplier         jsonb not null default '{}',
+  notes            text check (char_length(notes) <= 2000),
+  terms            text check (char_length(terms) <= 3000),
+  subtotal         numeric(14, 2) not null default 0,
+  vat_total        numeric(14, 2) not null default 0,
+  total            numeric(14, 2) not null default 0,
+  sent_at          timestamptz,
+  sent_to          text,
+  -- Work confirmation (customer acceptance)
+  accepted_on      date,
+  accepted_by      text check (char_length(accepted_by) <= 200),
+  accept_method    text check (accept_method in ('email', 'signed', 'lpo', 'whatsapp', 'phone', 'in_person')),
+  accept_reference text check (char_length(accept_reference) <= 100),
+  accept_note      text check (char_length(accept_note) <= 1000),
+  confirmed_by     uuid references public.profiles (id) on delete set null,
+  confirmed_at     timestamptz,
+  task_id          bigint references public.tasks (id) on delete set null,
+  proforma_id      bigint references public.invoices (id) on delete set null,
+  rejected_at      timestamptz,
+  reject_reason_id bigint references public.lost_reasons (id) on delete set null,
+  reject_note      text check (char_length(reject_note) <= 1000),
+  created_by       uuid references public.profiles (id) on delete set null,
+  created_at       timestamptz not null default now(),
+  updated_at       timestamptz not null default now(),
+  unique (base_number, revision)
+);
+create index if not exists quotations_customer_idx on public.quotations (customer_id);
+create index if not exists quotations_opportunity_idx on public.quotations (opportunity_id);
+
+create table if not exists public.quotation_lines (
+  id           bigint generated always as identity primary key,
+  quotation_id bigint not null references public.quotations (id) on delete cascade,
+  position     int not null,
+  description  text not null check (char_length(btrim(description)) between 1 and 500),
+  quantity     numeric(12, 3) not null check (quantity > 0),
+  unit_price   numeric(14, 2) not null check (unit_price >= 0),
+  vat_code     text not null check (vat_code in ('standard', 'zero', 'exempt', 'out_of_scope')),
+  net          numeric(14, 2) not null,
+  vat          numeric(14, 2) not null
+);
+create index if not exists quotation_lines_q_idx on public.quotation_lines (quotation_id);
+
+-- Default terms printed on quotations (Company settings).
+alter table public.company_settings add column if not exists quotation_terms text check (char_length(quotation_terms) <= 3000);
+alter table public.company_settings add column if not exists quotation_valid_days int not null default 30 check (quotation_valid_days between 1 and 365);
+
 -- Running totals on each invoice, kept up to date by private.refresh_invoice_payments().
 alter table public.invoices add column if not exists amount_paid numeric(14, 2) not null default 0;
 alter table public.invoices add column if not exists payment_reminded_at timestamptz;
@@ -925,6 +1041,10 @@ alter table public.departments            enable row level security;
 alter table public.recurring_journals     enable row level security;
 alter table public.schedules              enable row level security;
 alter table public.schedule_postings      enable row level security;
+alter table public.lost_reasons           enable row level security;
+alter table public.opportunities          enable row level security;
+alter table public.quotations             enable row level security;
+alter table public.quotation_lines        enable row level security;
 revoke all on public.profiles, public.customers, public.contacts, public.activities,
               public.work_types, public.tasks, public.task_updates,
               public.company_settings, public.invoice_counters, public.invoices, public.invoice_lines,
@@ -934,7 +1054,8 @@ revoke all on public.profiles, public.customers, public.contacts, public.activit
               public.suppliers, public.bills, public.bill_lines, public.supplier_payments, public.bill_allocations,
               public.credit_notes, public.credit_note_lines, public.receipts, public.receivable_allocations, public.recurring_invoices,
               public.bank_imports, public.bank_statement_lines, public.petty_cash_expenses,
-              public.departments, public.recurring_journals, public.schedules, public.schedule_postings
+              public.departments, public.recurring_journals, public.schedules, public.schedule_postings,
+              public.lost_reasons, public.opportunities, public.quotations, public.quotation_lines
   from public, anon, authenticated;
 
 -- -------------------------------------------------------------------------------------
@@ -1506,7 +1627,9 @@ declare
   d  jsonb := private.clean(p_data, '{
     "kind":   {"type": "enum", "required": true, "values": ["note", "call", "meeting", "email", "follow_up"]},
     "body":   {"type": "text", "required": true, "max": 5000},
-    "due_at": {"type": "date"}
+    "due_at": {"type": "date"},
+    "opportunity_id": {"type": "int"},
+    "assigned_to":    {"type": "uuid"}
   }');
   new_id bigint;
 begin
@@ -1518,9 +1641,17 @@ begin
       detail = '{"due_at": "Required for a follow-up"}';
   end if;
 
-  insert into public.activities (customer_id, user_id, kind, body, due_at)
+  if d ->> 'opportunity_id' is not null and not exists (
+       select 1 from public.opportunities where id = (d ->> 'opportunity_id')::bigint and customer_id = p_customer_id) then
+    raise exception 'Opportunity not found for this customer' using errcode = '22023';
+  end if;
+  if d ->> 'assigned_to' is not null and not exists (select 1 from public.profiles where id = (d ->> 'assigned_to')::uuid and active) then
+    raise exception 'Please fix the highlighted fields' using errcode = '22023', detail = '{"assigned_to": "Pick someone from the list"}';
+  end if;
+  insert into public.activities (customer_id, user_id, kind, body, due_at, opportunity_id, assigned_to)
   values (p_customer_id, me.id, d ->> 'kind', d ->> 'body',
-          case when d ->> 'kind' = 'follow_up' then (d ->> 'due_at')::date end)
+          case when d ->> 'kind' = 'follow_up' then (d ->> 'due_at')::date end, (d ->> 'opportunity_id')::bigint,
+          case when d ->> 'kind' = 'follow_up' then coalesce((d ->> 'assigned_to')::uuid, me.id) end)
   returning id into new_id;
   return new_id;
 end $$;
@@ -1925,7 +2056,9 @@ declare
     "iban":               {"type": "text", "max": 50},
     "swift":              {"type": "text", "max": 20},
     "payment_terms_days": {"type": "int"},
-    "invoice_notes":      {"type": "text", "max": 2000}
+    "invoice_notes":      {"type": "text", "max": 2000},
+    "quotation_terms":    {"type": "text", "max": 3000},
+    "quotation_valid_days": {"type": "int"}
   }');
 begin
   if coalesce((d ->> 'payment_terms_days')::int, 0) > 365 then
@@ -1937,7 +2070,11 @@ begin
     trn = d ->> 'trn', bank_name = d ->> 'bank_name', account_name = d ->> 'account_name',
     iban = upper(replace(d ->> 'iban', ' ', '')), swift = upper(d ->> 'swift'),
     payment_terms_days = coalesce((d ->> 'payment_terms_days')::int, 30),
-    invoice_notes = d ->> 'invoice_notes', updated_at = now()
+    invoice_notes = d ->> 'invoice_notes',
+    quotation_terms = case when p_data ? 'quotation_terms' then d ->> 'quotation_terms' else quotation_terms end,
+    quotation_valid_days = case when p_data ? 'quotation_valid_days' then least(greatest(coalesce((d ->> 'quotation_valid_days')::int, 30), 1), 365)
+                                else quotation_valid_days end,
+    updated_at = now()
   where id = 1;
 end $$;
 
@@ -6846,6 +6983,861 @@ begin
   delete from public.schedule_postings where id = p_id;
 end $$;
 
+
+-- -------------------------------------------------------------------------------------
+-- API: CRM (everyone with access except the HR-only employee role; work confirmation: managers)
+-- -------------------------------------------------------------------------------------
+
+create or replace function private.stage_probability(p_stage text) returns int
+language sql immutable as $$
+  select case p_stage when 'new' then 10 when 'contacted' then 20 when 'quotation' then 50
+                      when 'negotiation' then 70 when 'won' then 100 else 0 end
+$$;
+
+-- Log a line in the customer's activity history (stage changes, quotations sent...).
+create or replace function private.crm_note(p_customer bigint, p_opportunity bigint, p_user uuid, p_body text) returns void
+language sql security definer set search_path = '' as $$
+  insert into public.activities (customer_id, opportunity_id, user_id, kind, body) values (p_customer, p_opportunity, p_user, 'note', left(p_body, 5000))
+$$;
+
+-- ---------- lost reasons ----------
+
+create or replace function public.list_lost_reasons() returns json
+language plpgsql stable security definer set search_path = '' as $$
+declare
+  me public.profiles := private.current_member();
+begin
+  return coalesce((select json_agg(json_build_object('id', id, 'name', name, 'active', active) order by not active, lower(name))
+                   from public.lost_reasons), '[]');
+end $$;
+
+create or replace function public.save_lost_reason(p_id bigint, p_name text, p_active boolean default true) returns bigint
+language plpgsql security definer set search_path = '' as $$
+declare
+  me   public.profiles := private.current_manager();
+  v_id bigint;
+begin
+  if nullif(btrim(p_name), '') is null or char_length(btrim(p_name)) > 100 then
+    raise exception 'Please fix the highlighted fields' using errcode = '22023', detail = '{"name": "Enter a reason (up to 100 characters)"}';
+  end if;
+  begin
+    if p_id is null then
+      insert into public.lost_reasons (name, active) values (btrim(p_name), coalesce(p_active, true)) returning id into v_id;
+    else
+      update public.lost_reasons set name = btrim(p_name), active = coalesce(p_active, true) where id = p_id returning id into v_id;
+      if v_id is null then raise exception 'Not found' using errcode = 'P0002'; end if;
+    end if;
+  exception when unique_violation then
+    raise exception 'Please fix the highlighted fields' using errcode = '22023', detail = '{"name": "That reason is already in the list"}';
+  end;
+  return v_id;
+end $$;
+
+-- ---------- leads ----------
+
+-- Leads: customers with status "lead" that are not marked lost. With their open opportunities and next follow-up.
+create or replace function public.list_leads(p_q text default null, p_owner text default null, p_source text default null) returns json
+language plpgsql stable security definer set search_path = '' as $$
+declare
+  me  public.profiles := private.current_member();
+  pat text;
+begin
+  if nullif(btrim(p_q), '') is not null then
+    pat := '%' || replace(replace(replace(btrim(p_q), '\', '\\'), '%', '\%'), '_', '\_') || '%';
+  end if;
+  return json_build_object('today', private.today(), 'rows', coalesce((select json_agg(x order by x.created_at desc, x.id desc) from (
+    select c.id, c.name, c.kind, c.email, c.phone, c.source, c.services, c.created_at, c.owner_id, u.name as owner_name,
+           (select k.name from public.contacts k where k.customer_id = c.id order by k.is_primary desc, k.id limit 1) as contact_name,
+           (select count(*) from public.opportunities o where o.customer_id = c.id and o.stage not in ('won', 'lost')) as open_opportunities,
+           (select coalesce(sum(o.estimated_value), 0) from public.opportunities o where o.customer_id = c.id and o.stage not in ('won', 'lost')) as pipeline_value,
+           (select min(a.due_at) from public.activities a where a.customer_id = c.id and a.kind = 'follow_up' and not a.done) as next_follow_up,
+           (select max(a.created_at) from public.activities a where a.customer_id = c.id) as last_activity
+    from public.customers c left join public.profiles u on u.id = c.owner_id
+    where c.status = 'lead' and c.lost_at is null
+      and (pat is null or c.name ilike pat or c.email ilike pat or c.phone ilike pat
+           or exists (select 1 from public.contacts k where k.customer_id = c.id and (k.name ilike pat or k.email ilike pat or k.phone ilike pat)))
+      and (coalesce(p_owner, '') = '' or (p_owner = 'me' and c.owner_id = me.id) or (p_owner = 'none' and c.owner_id is null) or c.owner_id::text = p_owner)
+      and (coalesce(p_source, '') = '' or c.source = p_source)) x), '[]'),
+    'sources', coalesce((select json_agg(distinct source order by source) from public.customers where source is not null), '[]'));
+end $$;
+
+-- Quick lead capture: the lead, its contact person, and (optionally) the opportunity and a first follow-up.
+-- p_data: name, kind, contact_name, job_title, email, phone, source, services, notes, owner_id,
+--         opportunity_title, work_type_id, estimated_value, follow_up_on
+create or replace function public.create_lead(p_data jsonb) returns bigint
+language plpgsql security definer set search_path = '' as $$
+declare
+  me    public.profiles := private.current_member();
+  d     jsonb := private.clean(p_data, '{
+    "name":              {"type": "text", "required": true, "max": 200},
+    "kind":              {"type": "enum", "values": ["company", "individual"], "default": "company"},
+    "contact_name":      {"type": "text", "max": 200},
+    "job_title":         {"type": "text", "max": 100},
+    "email":             {"type": "text", "max": 200, "format": "email"},
+    "phone":             {"type": "text", "max": 20, "format": "phone"},
+    "source":            {"type": "text", "max": 100},
+    "services":          {"type": "text", "max": 200},
+    "notes":             {"type": "text", "max": 5000},
+    "owner_id":          {"type": "uuid"},
+    "opportunity_title": {"type": "text", "max": 200},
+    "work_type_id":      {"type": "int"},
+    "follow_up_on":      {"type": "date"}
+  }');
+  val   numeric;
+  cid   bigint;
+  v_opp bigint;
+begin
+  begin
+    val := coalesce(nullif(btrim(p_data ->> 'estimated_value'), '')::numeric, 0);
+  exception when others then val := -1;
+  end;
+  if val < 0 or scale(val) > 2 or val >= 1000000000000 then
+    raise exception 'Please fix the highlighted fields' using errcode = '22023', detail = '{"estimated_value": "Enter an amount, 0 or more"}';
+  end if;
+  if d ->> 'owner_id' is not null and not exists (select 1 from public.profiles where id = (d ->> 'owner_id')::uuid and active) then
+    raise exception 'Please fix the highlighted fields' using errcode = '22023', detail = '{"owner_id": "Pick someone from the list"}';
+  end if;
+  insert into public.customers (name, kind, status, email, phone, source, services, notes, owner_id, created_by)
+  values (d ->> 'name', d ->> 'kind', 'lead', d ->> 'email', d ->> 'phone', d ->> 'source', d ->> 'services', d ->> 'notes',
+          coalesce((d ->> 'owner_id')::uuid, me.id), me.id)
+  returning id into cid;
+  if d ->> 'contact_name' is not null then
+    insert into public.contacts (customer_id, name, job_title, email, phone, is_primary)
+    values (cid, d ->> 'contact_name', d ->> 'job_title', d ->> 'email', d ->> 'phone', true);
+  end if;
+  if d ->> 'opportunity_title' is not null or val > 0 then
+    insert into public.opportunities (customer_id, title, work_type_id, estimated_value, owner_id, created_by)
+    values (cid, coalesce(d ->> 'opportunity_title', d ->> 'services', 'New enquiry'), (d ->> 'work_type_id')::bigint, val,
+            coalesce((d ->> 'owner_id')::uuid, me.id), me.id)
+    returning id into v_opp;
+  end if;
+  if d ->> 'follow_up_on' is not null then
+    insert into public.activities (customer_id, opportunity_id, user_id, assigned_to, kind, body, due_at)
+    values (cid, v_opp, me.id, coalesce((d ->> 'owner_id')::uuid, me.id), 'follow_up', 'Follow up on the enquiry', (d ->> 'follow_up_on')::date);
+  end if;
+  return cid;
+end $$;
+
+-- Mark a lead as lost (with a reason); its open opportunities are closed as lost too. p_lost false reopens it.
+create or replace function public.set_lead_lost(p_customer bigint, p_lost boolean, p_reason bigint default null, p_note text default null) returns void
+language plpgsql security definer set search_path = '' as $$
+declare
+  me public.profiles := private.current_member();
+  c  public.customers;
+begin
+  select * into c from public.customers where id = p_customer for update;
+  if c.id is null then
+    raise exception 'Customer not found' using errcode = 'P0002';
+  end if;
+  if p_lost then
+    if c.status <> 'lead' then
+      raise exception 'Only leads can be marked lost; close the opportunity instead' using errcode = '22023';
+    end if;
+    if p_reason is null or not exists (select 1 from public.lost_reasons where id = p_reason) then
+      raise exception 'Please fix the highlighted fields' using errcode = '22023', detail = '{"reason_id": "Pick a reason"}';
+    end if;
+    update public.customers set lost_at = now(), lost_reason_id = p_reason, lost_note = left(nullif(btrim(p_note), ''), 1000), updated_at = now()
+    where id = p_customer;
+    update public.opportunities set stage = 'lost', probability = 0, lost_reason_id = p_reason, lost_note = left(nullif(btrim(p_note), ''), 1000),
+      closed_at = now(), updated_at = now()
+    where customer_id = p_customer and stage not in ('won', 'lost');
+    perform private.crm_note(p_customer, null, me.id, 'Marked as lost: ' || (select name from public.lost_reasons where id = p_reason)
+      || coalesce(' - ' || nullif(btrim(p_note), ''), ''));
+  else
+    update public.customers set lost_at = null, lost_reason_id = null, lost_note = null, updated_at = now() where id = p_customer;
+    perform private.crm_note(p_customer, null, me.id, 'Lead reopened');
+  end if;
+end $$;
+
+-- ---------- opportunities and pipeline ----------
+
+create or replace function public.save_opportunity(p_id bigint, p_data jsonb) returns bigint
+language plpgsql security definer set search_path = '' as $$
+declare
+  me    public.profiles := private.current_member();
+  d     jsonb := private.clean(p_data, '{
+    "customer_id":    {"type": "int", "required": true},
+    "title":          {"type": "text", "required": true, "max": 200},
+    "work_type_id":   {"type": "int"},
+    "probability":    {"type": "int"},
+    "expected_close": {"type": "date"},
+    "owner_id":       {"type": "uuid"},
+    "notes":          {"type": "text", "max": 2000}
+  }');
+  val   numeric;
+  errs  jsonb := '{}';
+  old_o public.opportunities;
+  v_id  bigint;
+begin
+  begin
+    val := coalesce(nullif(btrim(p_data ->> 'estimated_value'), '')::numeric, 0);
+  exception when others then val := -1;
+  end;
+  if val < 0 or scale(val) > 2 or val >= 1000000000000 then
+    errs := errs || '{"estimated_value": "Enter an amount, 0 or more"}';
+  end if;
+  if not exists (select 1 from public.customers where id = (d ->> 'customer_id')::bigint) then
+    errs := errs || '{"customer_id": "Pick a lead or customer"}';
+  end if;
+  if (d ->> 'probability')::int > 100 then
+    errs := errs || '{"probability": "0 to 100"}';
+  end if;
+  if d ->> 'owner_id' is not null and not exists (select 1 from public.profiles where id = (d ->> 'owner_id')::uuid) then
+    errs := errs || '{"owner_id": "Pick someone from the list"}';
+  end if;
+  if errs <> '{}' then
+    raise exception 'Please fix the highlighted fields' using errcode = '22023', detail = errs::text;
+  end if;
+  if p_id is null then
+    insert into public.opportunities (customer_id, title, work_type_id, estimated_value, probability, expected_close, owner_id, notes, created_by)
+    values ((d ->> 'customer_id')::bigint, d ->> 'title', (d ->> 'work_type_id')::bigint, val,
+            coalesce((d ->> 'probability')::int, 10), (d ->> 'expected_close')::date, coalesce((d ->> 'owner_id')::uuid, me.id), d ->> 'notes', me.id)
+    returning id into v_id;
+    perform private.crm_note((d ->> 'customer_id')::bigint, v_id, me.id, format('New opportunity: %s (AED %s)', d ->> 'title', to_char(val, 'FM999,999,999,990.00')));
+  else
+    select * into old_o from public.opportunities where id = p_id;
+    if old_o.id is null then
+      raise exception 'Opportunity not found' using errcode = 'P0002';
+    end if;
+    update public.opportunities set customer_id = (d ->> 'customer_id')::bigint, title = d ->> 'title', work_type_id = (d ->> 'work_type_id')::bigint,
+      estimated_value = val, probability = coalesce((d ->> 'probability')::int, old_o.probability), expected_close = (d ->> 'expected_close')::date,
+      owner_id = (d ->> 'owner_id')::uuid, notes = d ->> 'notes', updated_at = now()
+    where id = p_id returning id into v_id;
+  end if;
+  return v_id;
+end $$;
+
+-- Move an opportunity to another stage (the pipeline board). Lost needs a reason. Won is set by confirming work,
+-- or here when the job was confirmed without a quotation.
+create or replace function public.set_opportunity_stage(p_id bigint, p_stage text, p_reason bigint default null, p_note text default null) returns void
+language plpgsql security definer set search_path = '' as $$
+declare
+  me public.profiles := private.current_member();
+  o  public.opportunities;
+  labels jsonb := '{"new": "New", "contacted": "Contacted", "quotation": "Quotation sent", "negotiation": "Negotiation", "won": "Won", "lost": "Lost"}';
+begin
+  select * into o from public.opportunities where id = p_id for update;
+  if o.id is null then
+    raise exception 'Opportunity not found' using errcode = 'P0002';
+  end if;
+  if coalesce(p_stage, '') not in ('new', 'contacted', 'quotation', 'negotiation', 'won', 'lost') then
+    raise exception 'Unknown stage' using errcode = '22023';
+  end if;
+  if p_stage = o.stage then
+    return;
+  end if;
+  if p_stage = 'lost' and (p_reason is null or not exists (select 1 from public.lost_reasons where id = p_reason)) then
+    raise exception 'Please fix the highlighted fields' using errcode = '22023', detail = '{"reason_id": "Pick a reason"}';
+  end if;
+  update public.opportunities set stage = p_stage, probability = private.stage_probability(p_stage),
+    lost_reason_id = case when p_stage = 'lost' then p_reason end,
+    lost_note = case when p_stage = 'lost' then left(nullif(btrim(p_note), ''), 1000) end,
+    closed_at = case when p_stage in ('won', 'lost') then now() end, updated_at = now()
+  where id = p_id;
+  if p_stage = 'won' then
+    update public.customers set status = 'active', lost_at = null, updated_at = now() where id = o.customer_id and status = 'lead';
+  end if;
+  perform private.crm_note(o.customer_id, o.id, me.id, format('%s: %s → %s%s', o.title, labels ->> o.stage, labels ->> p_stage,
+    case when p_stage = 'lost' then ' (' || (select name from public.lost_reasons where id = p_reason) || coalesce(' - ' || nullif(btrim(p_note), ''), '') || ')' else '' end));
+end $$;
+
+-- stage: '' (all) | open | a stage; owner: '' | me | a user id
+create or replace function public.list_opportunities(p_q text default null, p_stage text default null, p_owner text default null) returns json
+language plpgsql stable security definer set search_path = '' as $$
+declare
+  me  public.profiles := private.current_member();
+  pat text;
+begin
+  if nullif(btrim(p_q), '') is not null then
+    pat := '%' || replace(replace(replace(btrim(p_q), '\', '\\'), '%', '\%'), '_', '\_') || '%';
+  end if;
+  return json_build_object('today', private.today(), 'rows', coalesce((select json_agg(x order by x.updated_at desc, x.id desc) from (
+    select o.id, o.title, o.customer_id, c.name as customer_name, c.status as customer_status, o.work_type_id, w.name as work_type,
+           o.estimated_value, o.probability, o.stage, o.expected_close, o.owner_id, u.name as owner_name, o.updated_at, o.closed_at,
+           lr.name as lost_reason, o.lost_note,
+           (select q.number from public.quotations q where q.opportunity_id = o.id and q.status not in ('superseded', 'cancelled')
+            order by q.id desc limit 1) as quotation_number,
+           (select min(a.due_at) from public.activities a where a.opportunity_id = o.id and a.kind = 'follow_up' and not a.done) as next_follow_up
+    from public.opportunities o
+    join public.customers c on c.id = o.customer_id
+    left join public.work_types w on w.id = o.work_type_id
+    left join public.profiles u on u.id = o.owner_id
+    left join public.lost_reasons lr on lr.id = o.lost_reason_id
+    where (pat is null or o.title ilike pat or c.name ilike pat)
+      and (case coalesce(p_stage, '') when '' then true when 'open' then o.stage not in ('won', 'lost') else o.stage = p_stage end)
+      and (coalesce(p_owner, '') = '' or (p_owner = 'me' and o.owner_id = me.id) or o.owner_id::text = p_owner)) x), '[]'));
+end $$;
+
+create or replace function public.get_opportunity(p_id bigint) returns json
+language plpgsql stable security definer set search_path = '' as $$
+declare
+  me     public.profiles := private.current_member();
+  result json;
+begin
+  select json_build_object('today', private.today(), 'opportunity', to_jsonb(o) || jsonb_build_object(
+      'customer_name', c.name, 'customer_status', c.status, 'work_type', w.name, 'owner_name', u.name, 'lost_reason', lr.name,
+      'task_title', (select title from public.tasks where id = o.task_id),
+      'quotations', coalesce((select jsonb_agg(jsonb_build_object('id', q.id, 'number', q.number, 'issue_date', q.issue_date, 'valid_until', q.valid_until,
+                                'status', q.status, 'total', q.total) order by q.id desc)
+                              from public.quotations q where q.opportunity_id = o.id), '[]'),
+      'activities', coalesce((select jsonb_agg(jsonb_build_object('id', a.id, 'kind', a.kind, 'body', a.body, 'due_at', a.due_at, 'done', a.done,
+                                'created_at', a.created_at, 'user_name', au.name, 'assignee_name', aa.name) order by a.created_at desc, a.id desc)
+                              from public.activities a left join public.profiles au on au.id = a.user_id left join public.profiles aa on aa.id = a.assigned_to
+                              where a.opportunity_id = o.id), '[]')))
+  into result
+  from public.opportunities o
+  join public.customers c on c.id = o.customer_id
+  left join public.work_types w on w.id = o.work_type_id
+  left join public.profiles u on u.id = o.owner_id
+  left join public.lost_reasons lr on lr.id = o.lost_reason_id
+  where o.id = p_id;
+  if result is null then
+    raise exception 'Opportunity not found' using errcode = 'P0002';
+  end if;
+  return result;
+end $$;
+
+create or replace function public.delete_opportunity(p_id bigint) returns void
+language plpgsql security definer set search_path = '' as $$
+declare
+  me public.profiles := private.current_manager();
+begin
+  delete from public.opportunities where id = p_id;
+  if not found then
+    raise exception 'Opportunity not found' using errcode = 'P0002';
+  end if;
+end $$;
+
+-- Opportunities and quotations of one customer (for the customer's page).
+create or replace function public.customer_sales(p_customer bigint) returns json
+language plpgsql stable security definer set search_path = '' as $$
+declare
+  me public.profiles := private.current_member();
+begin
+  return json_build_object(
+    'lost', (select json_build_object('at', c.lost_at, 'reason', lr.name, 'note', c.lost_note)
+             from public.customers c left join public.lost_reasons lr on lr.id = c.lost_reason_id where c.id = p_customer and c.lost_at is not null),
+    'opportunities', coalesce((select json_agg(json_build_object('id', o.id, 'title', o.title, 'stage', o.stage, 'estimated_value', o.estimated_value,
+                                'expected_close', o.expected_close, 'owner_name', u.name) order by o.stage in ('won', 'lost'), o.updated_at desc)
+                               from public.opportunities o left join public.profiles u on u.id = o.owner_id where o.customer_id = p_customer), '[]'),
+    'quotations', coalesce((select json_agg(json_build_object('id', q.id, 'number', q.number, 'subject', q.subject, 'issue_date', q.issue_date,
+                              'valid_until', q.valid_until, 'status', q.status, 'total', q.total) order by q.id desc)
+                            from public.quotations q where q.customer_id = p_customer and q.status <> 'superseded'), '[]'));
+end $$;
+
+-- ---------- quotations ----------
+
+-- Create (p_id null) or edit a draft quotation. p_data: customer_id, opportunity_id, issue_date, valid_until, subject,
+-- attention, notes, terms, lines: [{description, quantity, unit_price, vat_code}]
+create or replace function public.save_quotation(p_id bigint, p_data jsonb) returns bigint
+language plpgsql security definer set search_path = '' as $$
+declare
+  me    public.profiles := private.current_member();
+  d     jsonb := private.clean(p_data, '{
+    "customer_id":    {"type": "int", "required": true},
+    "opportunity_id": {"type": "int"},
+    "issue_date":     {"type": "date", "required": true},
+    "valid_until":    {"type": "date"},
+    "subject":        {"type": "text", "required": true, "max": 200},
+    "attention":      {"type": "text", "max": 200},
+    "notes":          {"type": "text", "max": 2000},
+    "terms":          {"type": "text", "max": 3000}
+  }');
+  chk   jsonb := private.check_sales_lines(p_data -> 'lines');
+  errs  jsonb := '{}';
+  cust  public.customers;
+  co    public.company_settings;
+  old_q public.quotations;
+  base  text;
+  v_id  bigint;
+begin
+  select * into cust from public.customers where id = (d ->> 'customer_id')::bigint;
+  if cust.id is null then
+    errs := errs || '{"customer_id": "Pick a lead or customer"}';
+  end if;
+  if d ->> 'opportunity_id' is not null and not exists (
+       select 1 from public.opportunities where id = (d ->> 'opportunity_id')::bigint and customer_id = cust.id) then
+    errs := errs || '{"opportunity_id": "That opportunity is for another customer"}';
+  end if;
+  if (d ->> 'valid_until')::date < (d ->> 'issue_date')::date then
+    errs := errs || '{"valid_until": "Can''t be before the quotation date"}';
+  end if;
+  if chk ? 'error' then
+    errs := errs || jsonb_build_object('lines', chk ->> 'error');
+  end if;
+  if errs <> '{}' then
+    raise exception 'Please fix the highlighted fields' using errcode = '22023', detail = errs::text;
+  end if;
+  select * into co from public.company_settings where id = 1;
+  if p_id is null then
+    base := private.next_doc_number('quotation', 'QUO', (d ->> 'issue_date')::date);
+    insert into public.quotations (base_number, revision, number, customer_id, opportunity_id, issue_date, valid_until, subject, attention,
+      customer_name, customer_address, customer_trn, customer_email, supplier, notes, terms, subtotal, vat_total, total, created_by)
+    values (base, 0, base, cust.id, (d ->> 'opportunity_id')::bigint, (d ->> 'issue_date')::date,
+            coalesce((d ->> 'valid_until')::date, (d ->> 'issue_date')::date + co.quotation_valid_days), d ->> 'subject', d ->> 'attention',
+            cust.name, concat_ws(E'\n', cust.address, cust.city, cust.country), cust.trn, cust.email, to_jsonb(co) - 'id' - 'updated_at',
+            d ->> 'notes', coalesce(d ->> 'terms', co.quotation_terms), (chk ->> 'subtotal')::numeric, (chk ->> 'vat')::numeric,
+            (chk ->> 'subtotal')::numeric + (chk ->> 'vat')::numeric, me.id)
+    returning id into v_id;
+  else
+    select * into old_q from public.quotations where id = p_id for update;
+    if old_q.id is null then
+      raise exception 'Quotation not found' using errcode = 'P0002';
+    end if;
+    if old_q.status <> 'draft' then
+      raise exception 'This quotation has been sent, so it can''t be changed. Make a revision instead.' using errcode = '22023';
+    end if;
+    v_id := p_id;
+    update public.quotations set customer_id = cust.id, opportunity_id = (d ->> 'opportunity_id')::bigint, issue_date = (d ->> 'issue_date')::date,
+      valid_until = (d ->> 'valid_until')::date, subject = d ->> 'subject', attention = d ->> 'attention',
+      customer_name = cust.name, customer_address = concat_ws(E'\n', cust.address, cust.city, cust.country), customer_trn = cust.trn,
+      customer_email = cust.email, supplier = to_jsonb(co) - 'id' - 'updated_at', notes = d ->> 'notes', terms = d ->> 'terms',
+      subtotal = (chk ->> 'subtotal')::numeric, vat_total = (chk ->> 'vat')::numeric,
+      total = (chk ->> 'subtotal')::numeric + (chk ->> 'vat')::numeric, updated_at = now()
+    where id = v_id;
+    delete from public.quotation_lines where quotation_id = v_id;
+  end if;
+  insert into public.quotation_lines (quotation_id, position, description, quantity, unit_price, vat_code, net, vat)
+  select v_id, x.ord, x.l ->> 'description', (x.l ->> 'quantity')::numeric, (x.l ->> 'unit_price')::numeric,
+         x.l ->> 'vat_code', (x.l ->> 'net')::numeric, (x.l ->> 'vat')::numeric
+  from jsonb_array_elements(chk -> 'lines') with ordinality as x(l, ord);
+  return v_id;
+end $$;
+
+-- A revision for fee negotiation: a copy as a new draft (same base number, next revision). The earlier one is
+-- superseded once the revision is sent.
+create or replace function public.revise_quotation(p_id bigint) returns bigint
+language plpgsql security definer set search_path = '' as $$
+declare
+  me   public.profiles := private.current_member();
+  q    public.quotations;
+  rev  int;
+  v_id bigint;
+begin
+  select * into q from public.quotations where id = p_id;
+  if q.id is null then
+    raise exception 'Quotation not found' using errcode = 'P0002';
+  end if;
+  if q.status in ('accepted', 'cancelled', 'superseded') then
+    raise exception 'This quotation is %, so it can''t be revised', q.status using errcode = '22023';
+  end if;
+  if exists (select 1 from public.quotations where base_number = q.base_number and status = 'draft' and id <> q.id) then
+    raise exception 'A draft revision already exists' using errcode = '22023';
+  end if;
+  select max(revision) + 1 into rev from public.quotations where base_number = q.base_number;
+  insert into public.quotations (base_number, revision, number, customer_id, opportunity_id, issue_date, valid_until, subject, attention,
+    customer_name, customer_address, customer_trn, customer_email, supplier, notes, terms, subtotal, vat_total, total, created_by)
+  values (q.base_number, rev, q.base_number || '-R' || rev, q.customer_id, q.opportunity_id, private.today(),
+          private.today() + coalesce(q.valid_until - q.issue_date, 30), q.subject, q.attention,
+          q.customer_name, q.customer_address, q.customer_trn, q.customer_email, q.supplier, q.notes, q.terms, q.subtotal, q.vat_total, q.total, me.id)
+  returning id into v_id;
+  insert into public.quotation_lines (quotation_id, position, description, quantity, unit_price, vat_code, net, vat)
+  select v_id, position, description, quantity, unit_price, vat_code, net, vat from public.quotation_lines where quotation_id = p_id;
+  return v_id;
+end $$;
+
+-- Record that the quotation was emailed. Earlier revisions become superseded; the opportunity moves to
+-- "Quotation sent" (or "Negotiation" for a revision).
+create or replace function public.mark_quotation_sent(p_id bigint, p_to text) returns void
+language plpgsql security definer set search_path = '' as $$
+declare
+  me public.profiles := private.current_member();
+  q  public.quotations;
+  o  public.opportunities;
+begin
+  select * into q from public.quotations where id = p_id for update;
+  if q.id is null then
+    raise exception 'Quotation not found' using errcode = 'P0002';
+  end if;
+  if q.status not in ('draft', 'sent') then
+    raise exception 'This quotation is %', q.status using errcode = '22023';
+  end if;
+  update public.quotations set status = 'sent', sent_at = now(), sent_to = left(nullif(btrim(p_to), ''), 500), updated_at = now() where id = p_id;
+  update public.quotations set status = 'superseded', updated_at = now()
+  where base_number = q.base_number and revision < q.revision and status in ('draft', 'sent', 'rejected');
+  if q.status = 'draft' then
+    perform private.crm_note(q.customer_id, q.opportunity_id, me.id,
+      format('Sent quotation %s (AED %s) to %s', q.number, to_char(q.total, 'FM999,999,999,990.00'), coalesce(nullif(btrim(p_to), ''), 'the customer')));
+  end if;
+  select * into o from public.opportunities where id = q.opportunity_id;
+  if o.id is not null and o.stage in ('new', 'contacted', 'quotation') then
+    update public.opportunities set stage = case when q.revision > 0 then 'negotiation' else 'quotation' end,
+      probability = private.stage_probability(case when q.revision > 0 then 'negotiation' else 'quotation' end),
+      estimated_value = case when o.estimated_value = 0 then q.subtotal else o.estimated_value end, updated_at = now()
+    where id = o.id;
+  end if;
+end $$;
+
+-- The customer said no. The opportunity is left open (a revision may follow) unless p_close_opportunity.
+create or replace function public.reject_quotation(p_id bigint, p_reason bigint, p_note text default null, p_close_opportunity boolean default false) returns void
+language plpgsql security definer set search_path = '' as $$
+declare
+  me public.profiles := private.current_member();
+  q  public.quotations;
+begin
+  select * into q from public.quotations where id = p_id for update;
+  if q.id is null then
+    raise exception 'Quotation not found' using errcode = 'P0002';
+  end if;
+  if q.status <> 'sent' then
+    raise exception 'Only a sent quotation can be marked as rejected' using errcode = '22023';
+  end if;
+  if p_reason is null or not exists (select 1 from public.lost_reasons where id = p_reason) then
+    raise exception 'Please fix the highlighted fields' using errcode = '22023', detail = '{"reason_id": "Pick a reason"}';
+  end if;
+  update public.quotations set status = 'rejected', rejected_at = now(), reject_reason_id = p_reason, reject_note = left(nullif(btrim(p_note), ''), 1000),
+    updated_at = now() where id = p_id;
+  perform private.crm_note(q.customer_id, q.opportunity_id, me.id, format('Quotation %s rejected: %s%s', q.number,
+    (select name from public.lost_reasons where id = p_reason), coalesce(' - ' || nullif(btrim(p_note), ''), '')));
+  if p_close_opportunity and q.opportunity_id is not null then
+    perform public.set_opportunity_stage(q.opportunity_id, 'lost', p_reason, p_note);
+  end if;
+end $$;
+
+create or replace function public.cancel_quotation(p_id bigint) returns void
+language plpgsql security definer set search_path = '' as $$
+declare
+  me public.profiles := private.current_member();
+begin
+  update public.quotations set status = 'cancelled', updated_at = now() where id = p_id and status in ('draft', 'sent', 'rejected');
+  if not found then
+    raise exception 'Only a draft, sent or rejected quotation can be cancelled' using errcode = '22023';
+  end if;
+end $$;
+
+-- Work confirmation: the customer accepted the quotation. Records how, wins the opportunity, makes a lead a customer,
+-- and (optionally) creates the task for operations and a proforma invoice from the quotation's lines. Managers only.
+-- p_data: accepted_on, accepted_by, accept_method, accept_reference, accept_note,
+--         create_task (bool), assigned_to, due_date, create_proforma (bool)
+create or replace function public.confirm_work(p_id bigint, p_data jsonb) returns json
+language plpgsql security definer set search_path = '' as $$
+declare
+  me    public.profiles := private.current_manager();
+  d     jsonb := private.clean(p_data, '{
+    "accepted_on":      {"type": "date", "required": true},
+    "accepted_by":      {"type": "text", "max": 200},
+    "accept_method":    {"type": "enum", "required": true, "values": ["email", "signed", "lpo", "whatsapp", "phone", "in_person"]},
+    "accept_reference": {"type": "text", "max": 100},
+    "accept_note":      {"type": "text", "max": 1000},
+    "create_task":      {"type": "bool"},
+    "assigned_to":      {"type": "uuid"},
+    "due_date":         {"type": "date"},
+    "create_proforma":  {"type": "bool"}
+  }');
+  q     public.quotations;
+  o     public.opportunities;
+  tid   bigint;
+  pid   bigint;
+begin
+  select * into q from public.quotations where id = p_id for update;
+  if q.id is null then
+    raise exception 'Quotation not found' using errcode = 'P0002';
+  end if;
+  if q.status not in ('sent', 'draft') then
+    raise exception 'This quotation is %, so it can''t be confirmed', q.status using errcode = '22023';
+  end if;
+  if (d ->> 'accepted_on')::date > private.today() then
+    raise exception 'Please fix the highlighted fields' using errcode = '22023', detail = '{"accepted_on": "Can''t be in the future"}';
+  end if;
+  if d ->> 'accept_method' = 'lpo' and d ->> 'accept_reference' is null then
+    raise exception 'Please fix the highlighted fields' using errcode = '22023', detail = '{"accept_reference": "Enter the LPO number"}';
+  end if;
+  select * into o from public.opportunities where id = q.opportunity_id;
+  if (d ->> 'create_task')::boolean then
+    tid := public.save_task(null, jsonb_build_object('title', q.subject, 'customer_id', q.customer_id, 'work_type_id', o.work_type_id,
+      'assigned_to', d ->> 'assigned_to', 'due_date', d ->> 'due_date', 'priority', 'normal',
+      'description', format('Confirmed on quotation %s (AED %s), %s%s.', q.number, to_char(q.total, 'FM999,999,999,990.00'),
+                            replace(d ->> 'accept_method', '_', ' '), coalesce(', ref. ' || (d ->> 'accept_reference'), ''))
+                     || coalesce(E'\n' || (d ->> 'accept_note'), '')));
+  end if;
+  if (d ->> 'create_proforma')::boolean then
+    pid := public.save_invoice(null, jsonb_build_object('kind', 'proforma', 'customer_id', q.customer_id, 'task_id', tid,
+      'issue_date', private.today(), 'notes', 'As per quotation ' || q.number || coalesce(E'\n' || q.notes, ''),
+      'lines', (select jsonb_agg(jsonb_build_object('description', description, 'quantity', quantity, 'unit_price', unit_price, 'vat_code', vat_code) order by position)
+                from public.quotation_lines where quotation_id = q.id)));
+  end if;
+  update public.quotations set status = 'accepted', accepted_on = (d ->> 'accepted_on')::date, accepted_by = d ->> 'accepted_by',
+    accept_method = d ->> 'accept_method', accept_reference = d ->> 'accept_reference', accept_note = d ->> 'accept_note',
+    confirmed_by = me.id, confirmed_at = now(), task_id = tid, proforma_id = pid, updated_at = now(),
+    sent_at = coalesce(sent_at, now())
+  where id = q.id;
+  update public.quotations set status = 'superseded', updated_at = now()
+  where base_number = q.base_number and id <> q.id and status in ('draft', 'sent', 'rejected');
+  if o.id is not null then
+    update public.opportunities set stage = 'won', probability = 100, closed_at = now(), task_id = coalesce(tid, task_id),
+      estimated_value = q.subtotal, updated_at = now()
+    where id = o.id;
+  end if;
+  update public.customers set status = 'active', lost_at = null, updated_at = now() where id = q.customer_id and status = 'lead';
+  perform private.crm_note(q.customer_id, q.opportunity_id, me.id, format('Work confirmed on quotation %s (%s%s)', q.number,
+    replace(d ->> 'accept_method', '_', ' '), coalesce(', ref. ' || (d ->> 'accept_reference'), '')));
+  return json_build_object('task_id', tid, 'proforma_id', pid);
+end $$;
+
+create or replace function public.get_quotation(p_id bigint) returns json
+language plpgsql stable security definer set search_path = '' as $$
+declare
+  me     public.profiles := private.current_member();
+  result json;
+begin
+  select json_build_object('today', private.today(), 'quotation', to_jsonb(q) || jsonb_build_object(
+      'opportunity_title', o.title, 'opportunity_stage', o.stage, 'created_by_name', u.name, 'confirmed_by_name', cu.name,
+      'customer_status', c.status, 'reject_reason', lr.name,
+      'task_title', (select title from public.tasks where id = q.task_id),
+      'proforma_number', (select number from public.invoices where id = q.proforma_id),
+      'lines', coalesce((select jsonb_agg(to_jsonb(l) order by l.position) from public.quotation_lines l where l.quotation_id = q.id), '[]'),
+      'revisions', coalesce((select jsonb_agg(jsonb_build_object('id', r.id, 'number', r.number, 'status', r.status, 'total', r.total, 'issue_date', r.issue_date) order by r.revision)
+                             from public.quotations r where r.base_number = q.base_number), '[]'),
+      'contacts', coalesce((select jsonb_agg(k.name order by k.is_primary desc, k.name) from public.contacts k where k.customer_id = q.customer_id), '[]'),
+      'recipients', coalesce((
+        select jsonb_agg(e.email order by e.rank, e.email) from (
+          select lower(x.email) as email, min(x.rank) as rank from (
+            select c.email, 0 as rank where c.email is not null
+            union all
+            select k.email, case when k.is_primary then 1 else 2 end from public.contacts k where k.customer_id = q.customer_id and k.email is not null) x
+          group by lower(x.email)) e), '[]')))
+  into result
+  from public.quotations q
+  join public.customers c on c.id = q.customer_id
+  left join public.opportunities o on o.id = q.opportunity_id
+  left join public.profiles u on u.id = q.created_by
+  left join public.profiles cu on cu.id = q.confirmed_by
+  left join public.lost_reasons lr on lr.id = q.reject_reason_id
+  where q.id = p_id;
+  if result is null then
+    raise exception 'Quotation not found' using errcode = 'P0002';
+  end if;
+  return result;
+end $$;
+
+-- status: '' | draft | sent (awaiting reply) | expired | accepted | rejected | cancelled. Superseded revisions are left out.
+create or replace function public.list_quotations(p_q text default null, p_status text default null, p_page int default 1) returns json
+language plpgsql stable security definer set search_path = '' as $$
+declare
+  me        public.profiles := private.current_member();
+  page_size constant int := 25;
+  pg        int := greatest(coalesce(p_page, 1), 1);
+  t         date := private.today();
+  pat       text;
+  total     bigint;
+  v_rows    json;
+begin
+  if nullif(btrim(p_q), '') is not null then
+    pat := '%' || replace(replace(replace(btrim(p_q), '\', '\\'), '%', '\%'), '_', '\_') || '%';
+  end if;
+  with f as (
+    select q.* from public.quotations q
+    where q.status <> 'superseded'
+      and (pat is null or q.number ilike pat or q.customer_name ilike pat or q.subject ilike pat)
+      and (case coalesce(p_status, '')
+             when '' then true
+             when 'sent' then q.status = 'sent' and (q.valid_until is null or q.valid_until >= t)
+             when 'expired' then q.status = 'sent' and q.valid_until < t
+             else q.status = p_status end))
+  select (select count(*) from f), coalesce((select json_agg(x order by x.issue_date desc, x.id desc) from (
+    select f.id, f.number, f.revision, f.customer_id, f.customer_name, f.subject, f.issue_date, f.valid_until, f.status, f.total, f.sent_at, f.accepted_on,
+           u.name as created_by_name
+    from f left join public.profiles u on u.id = f.created_by
+    order by f.issue_date desc, f.id desc limit page_size offset (pg - 1) * page_size) x), '[]')
+  into total, v_rows;
+  return json_build_object('quotations', v_rows, 'total', total, 'page', pg, 'pageSize', page_size, 'today', t);
+end $$;
+
+-- ---------- follow-ups and contacts ----------
+
+-- when: overdue | today | week (next 7 days) | later | open (all not done) | done (last 60 days); who: mine | all
+create or replace function public.list_follow_ups(p_when text default 'open', p_who text default 'mine') returns json
+language plpgsql stable security definer set search_path = '' as $$
+declare
+  me public.profiles := private.current_member();
+  t  date := private.today();
+begin
+  return json_build_object('today', t,
+    'counts', (select json_build_object(
+        'overdue', count(*) filter (where not a.done and a.due_at < t),
+        'today', count(*) filter (where not a.done and a.due_at = t),
+        'week', count(*) filter (where not a.done and a.due_at between t + 1 and t + 7))
+      from public.activities a where a.kind = 'follow_up' and (p_who = 'all' or coalesce(a.assigned_to, a.user_id) = me.id)),
+    'rows', coalesce((select json_agg(x order by x.done, x.due_at, x.id) from (
+      select a.id, a.body, a.due_at, a.done, a.created_at, a.customer_id, c.name as customer_name, c.status as customer_status,
+             a.opportunity_id, o.title as opportunity_title, u.name as user_name, coalesce(aa.name, u.name) as assignee_name,
+             (select k.phone from public.contacts k where k.customer_id = c.id and k.phone is not null order by k.is_primary desc, k.id limit 1) as contact_phone,
+             coalesce(c.phone, '') as customer_phone
+      from public.activities a
+      join public.customers c on c.id = a.customer_id
+      left join public.opportunities o on o.id = a.opportunity_id
+      left join public.profiles u on u.id = a.user_id
+      left join public.profiles aa on aa.id = a.assigned_to
+      where a.kind = 'follow_up'
+        and (p_who = 'all' or coalesce(a.assigned_to, a.user_id) = me.id)
+        and (case coalesce(p_when, 'open')
+               when 'overdue' then not a.done and a.due_at < t
+               when 'today' then not a.done and a.due_at = t
+               when 'week' then not a.done and a.due_at between t + 1 and t + 7
+               when 'later' then not a.done and a.due_at > t + 7
+               when 'done' then a.done and a.due_at >= t - 60
+               else not a.done end)
+      order by a.done, a.due_at, a.id limit 200) x), '[]'));
+end $$;
+
+-- Every contact person, with their company.
+create or replace function public.list_all_contacts(p_q text default null) returns json
+language plpgsql stable security definer set search_path = '' as $$
+declare
+  me  public.profiles := private.current_member();
+  pat text;
+begin
+  if nullif(btrim(p_q), '') is not null then
+    pat := '%' || replace(replace(replace(btrim(p_q), '\', '\\'), '%', '\%'), '_', '\_') || '%';
+  end if;
+  return coalesce((select json_agg(x order by lower(x.name), x.id) from (
+    select k.id, k.name, k.job_title, k.email, k.phone, k.is_primary, k.customer_id, c.name as customer_name, c.status as customer_status
+    from public.contacts k join public.customers c on c.id = k.customer_id
+    where pat is null or k.name ilike pat or k.email ilike pat or k.phone ilike pat or c.name ilike pat or k.job_title ilike pat
+    order by lower(k.name), k.id limit 500) x), '[]');
+end $$;
+
+-- ---------- lost business ----------
+
+create or replace function public.list_lost(p_from date default null, p_to date default null) returns json
+language plpgsql stable security definer set search_path = '' as $$
+declare
+  me public.profiles := private.current_member();
+  f  date := coalesce(p_from, private.fy_start(private.today()));
+  t  date := coalesce(p_to, private.today());
+begin
+  return json_build_object('from', f, 'to', t,
+    'leads', coalesce((select json_agg(x order by x.lost_at desc) from (
+      select c.id, c.name, c.source, c.lost_at, lr.name as reason, c.lost_note, u.name as owner_name
+      from public.customers c left join public.lost_reasons lr on lr.id = c.lost_reason_id left join public.profiles u on u.id = c.owner_id
+      where c.lost_at is not null and (c.lost_at at time zone 'Asia/Dubai')::date between f and t) x), '[]'),
+    'opportunities', coalesce((select json_agg(x order by x.closed_at desc) from (
+      select o.id, o.title, o.customer_id, c.name as customer_name, o.estimated_value, o.closed_at, lr.name as reason, o.lost_note, u.name as owner_name
+      from public.opportunities o join public.customers c on c.id = o.customer_id
+      left join public.lost_reasons lr on lr.id = o.lost_reason_id left join public.profiles u on u.id = o.owner_id
+      where o.stage = 'lost' and (o.closed_at at time zone 'Asia/Dubai')::date between f and t) x), '[]'),
+    'by_reason', coalesce((select json_agg(x order by x.count desc, x.reason) from (
+      select coalesce(lr.name, 'No reason given') as reason, count(*) as count, coalesce(sum(o.estimated_value), 0) as value
+      from public.opportunities o left join public.lost_reasons lr on lr.id = o.lost_reason_id
+      where o.stage = 'lost' and (o.closed_at at time zone 'Asia/Dubai')::date between f and t
+      group by 1) x), '[]'));
+end $$;
+
+-- ---------- CRM dashboard and reports ----------
+
+create or replace function public.crm_dashboard() returns json
+language plpgsql stable security definer set search_path = '' as $$
+declare
+  me public.profiles := private.current_member();
+  t  date := private.today();
+  m  date := date_trunc('month', t)::date;
+  fy date := private.fy_start(t);
+begin
+  return json_build_object('today', t, 'month_start', m, 'fy_start', fy,
+    'leads_open', (select count(*) from public.customers where status = 'lead' and lost_at is null),
+    'leads_new_month', (select count(*) from public.customers c where (c.created_at at time zone 'Asia/Dubai')::date >= m
+                        and (c.status = 'lead' or c.lost_at is not null or exists (select 1 from public.opportunities o where o.customer_id = c.id))),
+    'pipeline', (select json_build_object('count', count(*), 'value', coalesce(sum(estimated_value), 0),
+                                          'weighted', coalesce(sum(estimated_value * probability / 100.0), 0))
+                 from public.opportunities where stage not in ('won', 'lost')),
+    'by_stage', coalesce((select json_agg(x order by x.ord) from (
+      select s.stage, s.ord, count(o.id) as count, coalesce(sum(o.estimated_value), 0) as value
+      from (values ('new', 1), ('contacted', 2), ('quotation', 3), ('negotiation', 4)) s(stage, ord)
+      left join public.opportunities o on o.stage = s.stage
+      group by s.stage, s.ord) x), '[]'),
+    'won_year', (select json_build_object('count', count(*), 'value', coalesce(sum(estimated_value), 0))
+                 from public.opportunities where stage = 'won' and (closed_at at time zone 'Asia/Dubai')::date >= fy),
+    'lost_year', (select count(*) from public.opportunities where stage = 'lost' and (closed_at at time zone 'Asia/Dubai')::date >= fy),
+    'quotes_awaiting', (select json_build_object('count', count(*), 'value', coalesce(sum(total), 0))
+                        from public.quotations where status = 'sent' and (valid_until is null or valid_until >= t)),
+    'quotes_expired', (select count(*) from public.quotations where status = 'sent' and valid_until < t),
+    'follow_ups', (select json_build_object(
+        'overdue', count(*) filter (where due_at < t), 'today', count(*) filter (where due_at = t),
+        'mine_overdue', count(*) filter (where due_at < t and coalesce(assigned_to, user_id) = me.id),
+        'mine_today', count(*) filter (where due_at = t and coalesce(assigned_to, user_id) = me.id))
+      from public.activities where kind = 'follow_up' and not done),
+    'my_follow_ups', coalesce((select json_agg(x order by x.due_at, x.id) from (
+      select a.id, a.body, a.due_at, a.customer_id, c.name as customer_name
+      from public.activities a join public.customers c on c.id = a.customer_id
+      where a.kind = 'follow_up' and not a.done and a.due_at <= t + 2 and coalesce(a.assigned_to, a.user_id) = me.id
+      order by a.due_at, a.id limit 10) x), '[]'),
+    'awaiting', coalesce((select json_agg(x order by x.sent_at) from (
+      select q.id, q.number, q.customer_id, q.customer_name, q.subject, q.total, q.sent_at, q.valid_until
+      from public.quotations q where q.status = 'sent' order by q.sent_at limit 8) x), '[]'),
+    'recent_won', coalesce((select json_agg(x order by x.closed_at desc) from (
+      select o.id, o.title, o.customer_id, c.name as customer_name, o.estimated_value, o.closed_at
+      from public.opportunities o join public.customers c on c.id = o.customer_id
+      where o.stage = 'won' order by o.closed_at desc limit 5) x), '[]'));
+end $$;
+
+-- CRM report for a period: funnel and conversion, by salesperson, by lead source, by service, lost reasons.
+create or replace function public.crm_report(p_from date, p_to date) returns json
+language plpgsql stable security definer set search_path = '' as $$
+declare
+  me public.profiles := private.current_member();
+  f  date := coalesce(p_from, private.fy_start(private.today()));
+  t  date := coalesce(p_to, private.today());
+begin
+  return (
+    with o as (
+      select o.*, (o.created_at at time zone 'Asia/Dubai')::date as created_on, (o.closed_at at time zone 'Asia/Dubai')::date as closed_on
+      from public.opportunities o
+    ), q as (
+      select q.*, (q.sent_at at time zone 'Asia/Dubai')::date as sent_on from public.quotations q where q.revision = 0 and q.sent_at is not null
+    ), leads as (
+      select c.*, (c.created_at at time zone 'Asia/Dubai')::date as created_on from public.customers c
+      where (c.created_at at time zone 'Asia/Dubai')::date between f and t
+        and (c.status = 'lead' or c.lost_at is not null or exists (select 1 from public.opportunities x where x.customer_id = c.id))
+    )
+    select json_build_object('from', f, 'to', t,
+      'funnel', json_build_object(
+        'leads', (select count(*) from leads),
+        'opportunities', (select count(*) from o where created_on between f and t),
+        'quotations', (select count(*) from q where sent_on between f and t),
+        'quotations_value', (select coalesce(sum(total), 0) from q where sent_on between f and t),
+        'won', (select count(*) from o where stage = 'won' and closed_on between f and t),
+        'won_value', (select coalesce(sum(estimated_value), 0) from o where stage = 'won' and closed_on between f and t),
+        'lost', (select count(*) from o where stage = 'lost' and closed_on between f and t),
+        'leads_converted', (select count(*) from leads l where l.status = 'active')),
+      'by_person', coalesce((select json_agg(x order by x.won_value desc, x.name) from (
+        select p.id, p.name,
+               (select count(*) from leads l where l.owner_id = p.id) as leads,
+               (select count(*) from o where o.owner_id = p.id and o.created_on between f and t) as opportunities,
+               (select count(*) from q join public.opportunities oo on oo.id = q.opportunity_id where coalesce(oo.owner_id, q.created_by) = p.id and q.sent_on between f and t)
+                 + (select count(*) from q where q.opportunity_id is null and q.created_by = p.id and q.sent_on between f and t) as quotations,
+               (select count(*) from o where o.owner_id = p.id and o.stage = 'won' and o.closed_on between f and t) as won,
+               (select coalesce(sum(estimated_value), 0) from o where o.owner_id = p.id and o.stage = 'won' and o.closed_on between f and t) as won_value,
+               (select count(*) from o where o.owner_id = p.id and o.stage = 'lost' and o.closed_on between f and t) as lost,
+               (select count(*) from o where o.owner_id = p.id and o.stage not in ('won', 'lost')) as open,
+               (select coalesce(sum(estimated_value), 0) from o where o.owner_id = p.id and o.stage not in ('won', 'lost')) as open_value,
+               (select count(*) from public.activities a where a.user_id = p.id and a.kind <> 'follow_up'
+                  and (a.created_at at time zone 'Asia/Dubai')::date between f and t) as activities,
+               (select count(*) from public.activities a where coalesce(a.assigned_to, a.user_id) = p.id and a.kind = 'follow_up' and not a.done
+                  and a.due_at < private.today()) as overdue_follow_ups
+        from public.profiles p where p.role <> 'employee'
+      ) x where x.leads + x.opportunities + x.quotations + x.won + x.lost + x.open + x.activities > 0), '[]'),
+      'by_source', coalesce((select json_agg(x order by x.leads desc, x.source) from (
+        select s.source, s.leads, s.converted, s.lost,
+               (select coalesce(sum(o.estimated_value), 0) from o join leads l2 on l2.id = o.customer_id
+                where o.stage = 'won' and coalesce(l2.source, 'Not recorded') = s.source) as won_value
+        from (select coalesce(l.source, 'Not recorded') as source, count(*) as leads,
+                     count(*) filter (where l.status = 'active') as converted,
+                     count(*) filter (where l.lost_at is not null) as lost
+              from leads l group by 1) s) x), '[]'),
+      'by_service', coalesce((select json_agg(x order by x.won_value desc, x.service) from (
+        select coalesce(w.name, 'Not specified') as service, count(*) filter (where o.created_on between f and t) as opportunities,
+               count(*) filter (where o.stage = 'won' and o.closed_on between f and t) as won,
+               coalesce(sum(o.estimated_value) filter (where o.stage = 'won' and o.closed_on between f and t), 0) as won_value,
+               count(*) filter (where o.stage = 'lost' and o.closed_on between f and t) as lost
+        from o left join public.work_types w on w.id = o.work_type_id
+        where o.created_on between f and t or o.closed_on between f and t
+        group by 1) x), '[]'),
+      'lost_reasons', coalesce((select json_agg(x order by x.count desc, x.reason) from (
+        select coalesce(lr.name, 'No reason given') as reason, count(*) as count, coalesce(sum(o.estimated_value), 0) as value
+        from o left join public.lost_reasons lr on lr.id = o.lost_reason_id
+        where o.stage = 'lost' and o.closed_on between f and t group by 1) x), '[]')));
+end $$;
+
 -- Revenue account for the standard types of work (where not chosen yet).
 update public.work_types w set revenue_account_id = a.id
 from public.accounts a
@@ -7054,7 +8046,31 @@ begin
     'public.get_schedule(bigint)',
     'public.delete_schedule(bigint)',
     'public.run_schedules(bigint, date)',
-    'public.undo_schedule_posting(bigint)'
+    'public.undo_schedule_posting(bigint)',
+    'public.list_lost_reasons()',
+    'public.save_lost_reason(bigint, text, boolean)',
+    'public.list_leads(text, text, text)',
+    'public.create_lead(jsonb)',
+    'public.set_lead_lost(bigint, boolean, bigint, text)',
+    'public.save_opportunity(bigint, jsonb)',
+    'public.set_opportunity_stage(bigint, text, bigint, text)',
+    'public.list_opportunities(text, text, text)',
+    'public.get_opportunity(bigint)',
+    'public.delete_opportunity(bigint)',
+    'public.customer_sales(bigint)',
+    'public.save_quotation(bigint, jsonb)',
+    'public.revise_quotation(bigint)',
+    'public.mark_quotation_sent(bigint, text)',
+    'public.reject_quotation(bigint, bigint, text, boolean)',
+    'public.cancel_quotation(bigint)',
+    'public.confirm_work(bigint, jsonb)',
+    'public.get_quotation(bigint)',
+    'public.list_quotations(text, text, int)',
+    'public.list_follow_ups(text, text)',
+    'public.list_all_contacts(text)',
+    'public.list_lost(date, date)',
+    'public.crm_dashboard()',
+    'public.crm_report(date, date)'
   ] loop
     execute format('revoke all on function %s from public, anon', fn);
     execute format('grant execute on function %s to authenticated', fn);

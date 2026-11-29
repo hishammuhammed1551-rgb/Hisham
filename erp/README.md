@@ -1,6 +1,6 @@
 # Lowcaps ERP
 
-Internal system for the Lowcaps team. **Version 1.0 has Customers (CRM), Tasks, Invoices, Payments, Renewals, HR and a complete Finance module (general ledger; payables and VAT; receivables, bank reconciliation and petty cash; management reports, recurring journals, accruals and prepayments)**; expenses and reports are planned next and already appear in the menu as "Soon".
+Internal system for the Lowcaps team. **Version 1.1 has a full CRM (leads, opportunities and sales pipeline, quotations, work confirmation, follow-ups, CRM reports), Tasks, Invoices, Payments, Renewals, HR and a complete Finance module (general ledger; payables and VAT; receivables, bank reconciliation and petty cash; management reports, recurring journals, accruals and prepayments)**; expenses and reports are planned next and already appear in the menu as "Soon".
 
 It runs on **Supabase** (database and sign-in) and **GitHub Pages** (the pages), both free. There is no server to run or maintain.
 
@@ -67,6 +67,17 @@ It runs on **Supabase** (database and sign-in) and **GitHub Pages** (the pages),
   - **Leave:** annual and medical leave requests (counted in working days, skipping the weekend days set in Company settings) go to a manager for approval. Everyone sees their entitlement, taken, waiting and remaining days. Managers can't approve their own leave.
   - **Payslips:** managers create the month's payslips for everyone from their salary packages in one click, adjust overtime, bonus and deductions, and publish; employees see and download only their own published payslips (PDF).
   - Office location, "counts as at office" radius, work start time (for late), weekend days and default leave days are set by admins under **Company settings**.
+- **CRM** (its own section in the menu; for everyone except HR-only employees):
+  - **CRM dashboard:** open leads and new this month, pipeline value (and weighted by chance of winning), quotations awaiting a reply, won this year with the conversion rate, your follow-ups due, pipeline by stage, recently won.
+  - **Leads:** new enquiries captured in one form (company, contact person, source, what they need, estimated value, salesperson, first follow-up). A lead becomes a customer when work is confirmed; one that won't go ahead is **marked as lost** with a reason and can be reopened.
+  - **Contacts:** every contact person across leads and customers, searchable, with export.
+  - **Follow-ups:** calls, meetings, emails and reminders, given to anyone in the team; mine or everyone's, overdue / today / next 7 days / later / done, with the contact's phone to call.
+  - **Opportunities:** a potential job for a lead or customer: service, estimated value, chance of winning, expected close date, salesperson, with its own history.
+  - **Sales pipeline:** a board with New, Contacted, Quotation sent, Negotiation, Won and Lost; drag a card to move it (or use its menu on a phone). Losing needs a reason.
+  - **Quotations** (`QUO-2026-0001`): services and fees with VAT, validity and standard terms (Company settings), PDF and email from your mailbox. Sending one moves the opportunity to "Quotation sent". **Revise fees** creates `QUO-2026-0001-R1` for negotiation; the earlier one is marked revised. A rejected quotation records the reason.
+  - **Work confirmation:** when the customer accepts, a manager clicks **Confirm work**, records how (email, signed quotation, LPO with its number, WhatsApp, phone, in person) and by whom; the opportunity is won, the lead becomes a customer, and the job (task, assigned to someone) and a draft proforma invoice with the quotation's lines are created.
+  - **Lost leads:** lost leads and opportunities for any period, with reasons and values; the list of reasons is edited on the Types page.
+  - **CRM reports:** conversion (leads, opportunities, quotations, won, lost; win rate and quotation success), salesperson performance (leads, opportunities, quotations, won value, win rate, open pipeline, activities, overdue follow-ups), lead sources, services and lost reasons; Excel, CSV and PDF.
 - **Customers.** Company or individual, status (lead / active / inactive), UAE TRN (checked as 15 digits), contact details, address, how they found Lowcaps, which services they want (shipping, clearing, customs), notes, and the staff member who owns the account.
 - **Contacts.** Several people per customer, one marked as the main contact.
 - **Activity log.** Notes, calls, meetings and emails on each customer, plus follow-ups with a due date that can be marked done.
