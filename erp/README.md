@@ -8,6 +8,7 @@ It runs on **Supabase** (database and sign-in) and **GitHub Pages** (the pages),
 
 ## What it does
 
+- **Menu.** One section per module: **CRM**, **Operation** (tasks, renewals, invoices, payments), **Finance** (managers), **HR** and **Settings** (Types; Users and Company settings for admins). Clicking a section opens it at its main page and shows its pages; the others fold away. Clicking the section you're in folds or unfolds it.
 - **Accounts and roles.** People create their own account; it has no access until an administrator approves it under **Users**, where admins also set each person's role or take access away (effective immediately):
   - **Team member:** sees everything, adds and edits leads and customers, logs activity, comments on any task, and moves the status of tasks assigned to them.
   - **Manager:** everything a team member can do, plus creating, assigning, editing and deleting tasks, managing the **Types of work** list, and deleting customers.

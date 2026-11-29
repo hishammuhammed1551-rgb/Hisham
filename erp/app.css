@@ -403,3 +403,14 @@ td.center, th.center { text-align: center; }
 .funnel-step .value { font-size: 1.5rem; font-weight: 700; }
 .funnel-step .label { font-size: 0.85rem; }
 .confirm-card { border-color: var(--color-success); }
+
+/* Menu sections */
+.nav-section { display: flex; flex-direction: column; gap: 2px; }
+.nav a.nav-group { font-weight: 600; color: var(--color-text); margin-top: 2px; }
+.nav a.nav-group .grow { flex: 1; }
+.nav a.nav-group .chevron { font-size: 1.1rem; line-height: 1; color: var(--color-muted); transition: transform 0.15s ease; }
+.nav a.nav-group[aria-expanded="true"] .chevron { transform: rotate(90deg); }
+.nav-section.is-current > a.nav-group { color: var(--color-primary); }
+.nav-items { display: flex; flex-direction: column; gap: 2px; margin-left: 0.85rem; padding-left: 0.5rem; border-left: 1px solid var(--color-border); }
+.nav-items[hidden] { display: none; }
+.nav-items a { font-size: 0.9rem; }

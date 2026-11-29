@@ -257,13 +257,65 @@ function confirmAction(message) {
 
 // ---------- layout ----------
 
+// The main menu: one section per module (CRM, Operation, Finance, HR, Settings). Clicking a section opens it
+// (showing its pages) and goes to its main page; the section of the current page is open, the others folded.
+const NAV_GROUPS = [
+  { key: 'crm', label: 'CRM', icon: 'users', home: '#/crm', homeKey: 'crm', show: () => true, items: [
+    ['#/crm/leads', 'follow_up', 'Leads', 'crm-leads'], ['#/customers', 'users', 'Customers', 'customers'],
+    ['#/crm/contacts', 'users', 'Contacts', 'crm-contacts'], ['#/crm/follow-ups', 'follow_up', 'Follow-ups', 'crm-follow-ups'],
+    ['#/crm/opportunities', 'tag', 'Opportunities', 'crm-opportunities'], ['#/crm/quotations', 'invoice', 'Quotations', 'crm-quotations'],
+    ['#/crm/pipeline', 'chart', 'Sales pipeline', 'crm-pipeline'], ['#/crm/confirmations', 'task', 'Work confirmation', 'crm-confirmations'],
+    ['#/crm/lost', 'note', 'Lost leads', 'crm-lost'], ['#/crm/reports', 'chart', 'CRM reports', 'crm-reports']] },
+  { key: 'operation', label: 'Operation', icon: 'task', home: '#/tasks', homeKey: 'tasks', show: () => true, items: [
+    ['#/tasks', 'task', 'Tasks', 'tasks'], ['#/renewals', 'renew', 'Renewals', 'renewals'],
+    ['#/invoices', 'invoice', 'Invoices', 'invoices'], ['#/payments', 'cash', 'Payments', 'payments']] },
+  { key: 'finance', label: 'Finance', icon: 'chart', home: '#/finance', homeKey: 'finance', show: () => isManager(), items: [
+    ['#/finance/receipts', 'cash', 'Receipts', 'finance-receipts'], ['#/finance/credit-notes', 'invoice', 'Credit notes', 'finance-credit-notes'],
+    ['#/finance/recurring', 'renew', 'Recurring invoices', 'finance-recurring'], ['#/finance/suppliers', 'users', 'Suppliers', 'finance-suppliers'],
+    ['#/finance/bills', 'invoice', 'Bills', 'finance-bills'], ['#/finance/bank', 'cash', 'Bank & cash', 'finance-bank'],
+    ['#/finance/reconcile', 'task', 'Bank reconciliation', 'finance-reconcile'], ['#/finance/petty-cash', 'cash', 'Petty cash', 'finance-petty'],
+    ['#/finance/vat', 'tag', 'VAT return', 'finance-vat'], ['#/finance/journals', 'note', 'Journal entries', 'finance-journals'],
+    ['#/finance/recurring-journals', 'renew', 'Recurring journals', 'finance-recurring-journals'],
+    ['#/finance/schedules', 'follow_up', 'Accruals & prepayments', 'finance-schedules'], ['#/finance/reports', 'chart', 'Reports', 'finance-reports'],
+    ['#/finance/accounts', 'tag', 'Chart of accounts', 'finance-accounts']] },
+  { key: 'hr', label: 'HR', icon: 'badge', home: '#/hr', homeKey: 'hr', show: () => true, items: [
+    ['#/hr/attendance', 'follow_up', 'Attendance', 'hr-attendance'], ['#/hr/leave', 'meeting', 'Leave', 'hr-leave'],
+    ['#/hr/payslips', 'invoice', 'Payslips', 'hr-payslips'], ['#/hr/people', 'users', 'Team', 'hr-people']] },
+  { key: 'settings', label: 'Settings', icon: 'gear', home: '#/work-types', homeKey: 'work-types', show: () => isManager(), items: [
+    ['#/work-types', 'tag', 'Types', 'work-types'], ['#/users', 'key', 'Users', 'users', 'admin'], ['#/settings', 'gear', 'Company settings', 'settings', 'admin']] },
+];
+
+const navGroupOf = key => {
+  if (!key) return null;
+  const g = NAV_GROUPS.find(x => x.homeKey === key || x.items.some(i => i[3] === key));
+  return g ? g.key : null;
+};
+
+function navGroups(active, link, isAdmin) {
+  const current = navGroupOf(active);
+  return NAV_GROUPS.filter(g => g.show()).map(g => {
+    const open = g.key === current;
+    const items = h('div', { class: 'nav-items', id: `nav-${g.key}`, hidden: !open },
+      g.items.filter(i => i[4] !== 'admin' || isAdmin).map(([href, ic, label, key]) => link(href, ic, label, key)));
+    const head = h('a', {
+      class: 'nav-group', href: g.home, 'aria-expanded': String(open), 'aria-controls': `nav-${g.key}`,
+      'aria-current': active === g.homeKey && !g.items.some(i => i[3] === active) ? 'page' : null,
+      onclick: e => {
+        if (!open) return; // another module: go to its main page, which opens it
+        e.preventDefault(); // the current module: fold or unfold it
+        e.stopPropagation();
+        items.hidden = !items.hidden;
+        head.setAttribute('aria-expanded', String(!items.hidden));
+      },
+    }, icon(g.icon), h('span', { class: 'grow' }, g.label), h('span', { class: 'chevron', 'aria-hidden': 'true' }, '›'));
+    return h('div', { class: `nav-section${open ? ' is-current' : ''}` }, head, items);
+  });
+}
+
 function layout(active, ...content) {
   const isAdmin = state.user.role === 'admin';
   const link = (href, name, label, key) =>
     h('a', { href, 'aria-current': active === key ? 'page' : null }, icon(name), label);
-  const soon = (name, label) =>
-    h('a', { href: '#/coming-soon', 'aria-disabled': 'true', title: 'Coming in a later version' },
-      icon(name), label, h('span', { class: 'soon' }, 'Soon'));
 
   const shell = h('div', { class: 'shell' });
   shell.append(
@@ -281,49 +333,7 @@ function layout(active, ...content) {
         link('#/hr/people', 'users', 'Team', 'hr-people'))
       : h('nav', { class: 'nav', 'aria-label': 'Main' },
         link('#/', 'home', 'Dashboard', 'dashboard'),
-        h('div', { class: 'nav-heading' }, 'CRM'),
-        link('#/crm', 'chart', 'CRM dashboard', 'crm'),
-        link('#/crm/leads', 'follow_up', 'Leads', 'crm-leads'),
-        link('#/customers', 'users', 'Customers', 'customers'),
-        link('#/crm/contacts', 'users', 'Contacts', 'crm-contacts'),
-        link('#/crm/follow-ups', 'follow_up', 'Follow-ups', 'crm-follow-ups'),
-        link('#/crm/opportunities', 'tag', 'Opportunities', 'crm-opportunities'),
-        link('#/crm/quotations', 'invoice', 'Quotations', 'crm-quotations'),
-        link('#/crm/pipeline', 'chart', 'Sales pipeline', 'crm-pipeline'),
-        link('#/crm/confirmations', 'task', 'Work confirmation', 'crm-confirmations'),
-        link('#/crm/lost', 'note', 'Lost leads', 'crm-lost'),
-        link('#/crm/reports', 'chart', 'CRM reports', 'crm-reports'),
-        h('div', { class: 'nav-heading' }, 'Work'),
-        link('#/tasks', 'task', 'Tasks', 'tasks'),
-        link('#/renewals', 'renew', 'Renewals', 'renewals'),
-        link('#/invoices', 'invoice', 'Invoices', 'invoices'),
-        link('#/payments', 'cash', 'Payments', 'payments'),
-        isManager() && h('div', { class: 'nav-heading' }, 'Finance'),
-        isManager() && link('#/finance', 'chart', 'Overview', 'finance'),
-        isManager() && link('#/finance/receipts', 'cash', 'Receipts', 'finance-receipts'),
-        isManager() && link('#/finance/credit-notes', 'invoice', 'Credit notes', 'finance-credit-notes'),
-        isManager() && link('#/finance/recurring', 'renew', 'Recurring invoices', 'finance-recurring'),
-        isManager() && link('#/finance/suppliers', 'users', 'Suppliers', 'finance-suppliers'),
-        isManager() && link('#/finance/bills', 'invoice', 'Bills', 'finance-bills'),
-        isManager() && link('#/finance/bank', 'cash', 'Bank & cash', 'finance-bank'),
-        isManager() && link('#/finance/reconcile', 'task', 'Bank reconciliation', 'finance-reconcile'),
-        isManager() && link('#/finance/petty-cash', 'cash', 'Petty cash', 'finance-petty'),
-        isManager() && link('#/finance/vat', 'tag', 'VAT return', 'finance-vat'),
-        isManager() && link('#/finance/journals', 'note', 'Journal entries', 'finance-journals'),
-        isManager() && link('#/finance/recurring-journals', 'renew', 'Recurring journals', 'finance-recurring-journals'),
-        isManager() && link('#/finance/schedules', 'follow_up', 'Accruals & prepayments', 'finance-schedules'),
-        isManager() && link('#/finance/reports', 'chart', 'Reports', 'finance-reports'),
-        isManager() && link('#/finance/accounts', 'tag', 'Chart of accounts', 'finance-accounts'),
-        h('div', { class: 'nav-heading' }, 'HR'),
-        link('#/hr', 'badge', 'My HR', 'hr'),
-        link('#/hr/attendance', 'follow_up', 'Attendance', 'hr-attendance'),
-        link('#/hr/leave', 'meeting', 'Leave', 'hr-leave'),
-        link('#/hr/payslips', 'invoice', 'Payslips', 'hr-payslips'),
-        link('#/hr/people', 'users', 'Team', 'hr-people'),
-        isManager() && h('div', { class: 'nav-heading' }, 'Manage'),
-        isManager() && link('#/work-types', 'tag', 'Types', 'work-types'),
-        isAdmin && link('#/users', 'key', 'Users', 'users'),
-        isAdmin && link('#/settings', 'gear', 'Company settings', 'settings')),
+        navGroups(active, link, isAdmin)),
       h('div', { class: 'sidebar-user' },
         h('strong', {}, state.user.name),
         h('span', { class: 'muted' }, ROLE_LABEL[state.user.role] || state.user.role),

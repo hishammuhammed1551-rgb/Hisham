@@ -1162,3 +1162,35 @@ test('CRM: lead, opportunity, quotation with a fee revision, work confirmation, 
   if (SHOTS) await admin.screenshot({ path: `${SHOTS}/crm-dashboard.png`, fullPage: true });
   assert.deepEqual(errors, []);
 });
+
+test('menu: CRM, Operation, Finance, HR and Settings open one at a time to show their pages', { skip: !playwright }, async () => {
+  const errors = [];
+  const admin = await newPage(errors);
+  await signIn(admin, 'admin@lowcaps.test');
+  await admin.goto(base + '#/crm/leads');
+  await admin.waitForSelector('h1:text("Leads")');
+  const groups = await admin.$$eval('.nav a.nav-group', els => els.map(e => e.textContent.replace('›', '').trim()));
+  assert.deepEqual(groups, ['CRM', 'Operation', 'Finance', 'HR', 'Settings']);
+  assert.ok(await admin.isVisible('.nav a[aria-current=page]:text("Leads")'));
+  assert.equal(await admin.isVisible('.nav a:text-is("Bills")'), false, 'other modules are folded');
+  if (SHOTS) await admin.screenshot({ path: `${SHOTS}/menu-crm.png` });
+
+  // Clicking a folded module opens it at its main page and folds the others
+  await admin.click('.nav a.nav-group:has-text("Finance")');
+  await admin.waitForSelector('h1:text("Finance")');
+  assert.ok(await admin.isVisible('.nav a:text-is("Bills")'));
+  assert.equal(await admin.isVisible('.nav a:text-is("Leads")'), false);
+  // Clicking the open module folds it, and again unfolds it, without leaving the page
+  await admin.click('.nav a.nav-group:has-text("Finance")');
+  assert.equal(await admin.isVisible('.nav a:text-is("Bills")'), false);
+  await admin.click('.nav a.nav-group:has-text("Finance")');
+  assert.ok(await admin.isVisible('.nav a:text-is("Bills")'));
+  assert.ok(await admin.isVisible('h1:text("Finance")'));
+  await admin.click('.nav a.nav-group:has-text("Operation")');
+  await admin.waitForSelector('h1:text("Tasks")');
+  assert.ok(await admin.isVisible('.nav a:text-is("Payments")'));
+  await admin.click('.nav a.nav-group:has-text("CRM")');
+  await admin.waitForSelector('h1:text("CRM")');
+  assert.ok(await admin.isVisible('.nav a:text-is("Quotations")'));
+  assert.deepEqual(errors, []);
+});
