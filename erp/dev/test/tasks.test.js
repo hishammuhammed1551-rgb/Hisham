@@ -27,7 +27,7 @@ async function member(name, email, role) {
   const sb = createClient(base, 'local-dev-anon-key', { auth: { persistSession: false, autoRefreshToken: false } });
   const { data, error } = await sb.auth.signUp({ email, password: 'long-enough-password', options: { data: { name } } });
   assert.equal(error, null);
-  if (role) await db.pool.query('update public.profiles set role = $2, active = true where id = $1', [data.user.id, role]);
+  if (role) await db.pool.query('update public.profiles set role = $2, active = true, company_id = 1 where id = $1', [data.user.id, role]);
   return { sb, id: data.user.id };
 }
 

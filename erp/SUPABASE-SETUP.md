@@ -126,3 +126,19 @@ Keep backups somewhere private, **never in this GitHub repository** (it's public
 | Sign-up says to check email for a confirmation link | "Confirm email" is still on (step 3). |
 | Everything fails after a quiet week | The project was paused. Restore it in the Supabase dashboard. |
 | GitHub Pages shows 404 | Check step 5, and that the address ends in `/erp/`. |
+
+
+## Opening the ERP to other companies (version 2.0)
+
+Before you send the link to customers, check these in the Supabase dashboard:
+
+1. **Authentication → Sign In / Providers → Email:** **Allow new users to sign up** on, and **Confirm email** on, so every account has a real email address.
+2. **Authentication → URL Configuration:** **Site URL** is the ERP's address (for example `https://lowcaps-erp.pages.dev/erp/`), and the same address is under **Redirect URLs**, so confirmation and password-reset links come back to the ERP.
+3. **Authentication → Emails → SMTP Settings:** Supabase's built-in email is only for testing and sends a handful of emails per hour. Connect your own email service (for example Zoho Mail, Google Workspace, Brevo or Resend) so sign-up confirmations and password resets reliably reach customers. Optionally edit the **Confirm signup** email template to mention Lowcaps ERP.
+4. **Plan:** the free plan has a small database (500 MB) and no automatic backups. With real customers on it, move to the **Pro** plan, which adds daily backups and more room.
+
+Lowcaps' existing administrators are the **platform owners**: they see **Settings → Companies (owner)**. To make someone else a platform owner, run in the SQL editor (with their email):
+
+```sql
+update public.profiles set platform_admin = true where email = 'someone@lowcaps.ae';
+```

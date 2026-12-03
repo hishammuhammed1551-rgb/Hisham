@@ -1,6 +1,6 @@
 # Lowcaps ERP
 
-Internal system for the Lowcaps team. **Version 1.1 has a full CRM (leads, opportunities and sales pipeline, quotations, work confirmation, follow-ups, CRM reports), Tasks, Invoices, Payments, Renewals, HR and a complete Finance module (general ledger; payables and VAT; receivables, bank reconciliation and petty cash; management reports, recurring journals, accruals and prepayments)**; expenses and reports are planned next and already appear in the menu as "Soon".
+ERP for Lowcaps and, from version 2.0, for other companies on a **free 30-day trial**: each company signs up, sets itself up and works with its own data, completely separate from every other company. It has a full CRM (leads, opportunities and sales pipeline, quotations, work confirmation, follow-ups, CRM reports), Tasks, Invoices, Payments, Renewals, HR and a complete Finance module (general ledger; payables and VAT; receivables, bank reconciliation and petty cash; management reports, recurring journals, accruals and prepayments).
 
 It runs on **Supabase** (database and sign-in) and **GitHub Pages** (the pages), both free. There is no server to run or maintain.
 
@@ -9,7 +9,12 @@ It runs on **Supabase** (database and sign-in) and **GitHub Pages** (the pages),
 ## What it does
 
 - **Menu.** One section per module: **CRM**, **Operation** (tasks, renewals, invoices, payments), **Finance** (managers), **HR** and **Settings** (Types; Users and Company settings for admins). Clicking a section opens it at its main page and shows its pages; the others fold away. Clicking the section you're in folds or unfolds it.
-- **Accounts and roles.** People create their own account; it has no access until an administrator approves it under **Users**, where admins also set each person's role or take access away (effective immediately):
+- **Companies (version 2.0).** Anyone can open the ERP's link and **Create an account** (name, email, mobile number, password; Supabase emails a link to confirm the email). After signing in they **set up their company** (name, legal name, industry, emirate, address, phone, TRN and VAT registration, how many people will use it) and get a 30-day free trial with everything ready: the standard UAE chart of accounts, types of work, departments, renewal types and lost reasons. They become its administrator.
+  - **Each company only ever sees its own data**, enforced by the database itself (every row carries its company, and row level security only returns the signed-in person's company's rows), and numbers its own documents (each starts at INV-2026-0001, JV-2026-0001…). Lowcaps is company 1 with everything it had before.
+  - **Users:** the administrator **invites** people by email with a role, up to the company's number of users; when an invited person signs up with that email they join the company straight away (someone who had already signed up joins at once). Admins change roles or take access away under **Users**.
+  - **After the trial** the company can still sign in, see and export everything, but nothing can be added or changed until it is extended or activated. A banner shows the days left and when it has ended.
+  - **Companies (owner)** (Settings, for Lowcaps' administrators only): every company with its owner's name, email and mobile, status and trial end, users and activity; **Manage** extends a trial, activates (paying), suspends (no access) or changes the number of users. You never see inside other companies' data.
+- **Accounts and roles.** Each person's role in their company:
   - **Team member:** sees everything, adds and edits leads and customers, logs activity, comments on any task, and moves the status of tasks assigned to them.
   - **Manager:** everything a team member can do, plus creating, assigning, editing and deleting tasks, managing the **Types of work** list, and deleting customers.
   - **Administrator:** everything, plus managing users.

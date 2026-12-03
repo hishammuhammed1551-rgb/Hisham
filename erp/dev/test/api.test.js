@@ -38,7 +38,7 @@ async function signUp(name, email, password = 'long-enough-password') {
 }
 
 const promote = (email, role = 'admin') =>
-  db.pool.query("update public.profiles set role = $2, active = true where email = $1", [email, role]);
+  db.pool.query("update public.profiles set role = $2, active = true, company_id = 1 where email = $1", [email, role]);
 
 /** Call an RPC and return { data, error } where error has code/message/fields. */
 async function call(sb, fn, args) {
@@ -53,29 +53,31 @@ let admin;
 let staff;
 let customerId;
 
-test('new sign-ups get a profile with no access until an admin approves them', async () => {
+test('new sign-ups have no company until they set one up or are invited; invited people join with their role', async () => {
   admin = await signUp('Aisha Admin', 'admin@example.com');
   staff = await signUp('Sami Staff', 'sami@example.com');
 
   const me = await call(staff.sb, 'me');
   assert.deepEqual({ ...me.data, id: undefined },
-    { id: undefined, name: 'Sami Staff', email: 'sami@example.com', role: 'staff', active: false });
+    { id: undefined, name: 'Sami Staff', email: 'sami@example.com', mobile: null, role: 'staff', active: false,
+      company_id: null, company: null, platform_admin: false });
 
   const blocked = await call(staff.sb, 'dashboard');
   assert.equal(blocked.error.code, '42501');
-  assert.match(blocked.error.message, /waiting for an administrator/);
+  assert.match(blocked.error.message, /Set up your company first/);
 
-  // The owner makes themselves admin once with the SQL line from schema.sql.
+  // Lowcaps' administrator (company 1) invites Sami, who already has an account: Sami joins straight away.
   await promote('admin@example.com');
-  const users = await call(admin.sb, 'list_users');
-  assert.deepEqual(users.data.map(u => [u.email, u.active]), [['sami@example.com', false], ['admin@example.com', true]],
-    'waiting users are listed first for admins');
-
-  assert.equal((await call(staff.sb, 'admin_update_user', { p_id: staff.id, p_name: 'Sami', p_role: 'admin', p_active: true })).error.code,
-    '42501', 'a waiting user cannot approve themselves');
-  assert.equal((await call(admin.sb, 'admin_update_user', { p_id: staff.id, p_name: 'Sami Staff', p_role: 'staff', p_active: true })).error, null);
+  assert.equal((await call(staff.sb, 'invite_user', { p_email: 'x@example.com', p_role: 'staff' })).error.code, '42501');
+  assert.equal((await call(admin.sb, 'invite_user', { p_email: 'SAMI@example.com', p_role: 'staff' })).data, 'joined');
   assert.equal((await call(staff.sb, 'dashboard')).error, null);
+  const me2 = (await call(staff.sb, 'me')).data;
+  assert.deepEqual([me2.company_id, me2.active, me2.role, me2.company.name], [1, true, 'staff', 'Lowcaps']);
+  assert.deepEqual((await call(admin.sb, 'invite_user', { p_email: 'sami@example.com', p_role: 'staff' })).error.fields,
+    { email: 'Already a user of your company' });
 
+  const users = await call(admin.sb, 'list_users');
+  assert.deepEqual(users.data.map(u => [u.email, u.active]).sort(), [['admin@example.com', true], ['sami@example.com', true]]);
   const staffView = await call(staff.sb, 'list_users');
   assert.equal(staffView.data[0].email, undefined, 'staff do not see colleagues\' emails');
 });

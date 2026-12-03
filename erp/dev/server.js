@@ -16,14 +16,14 @@ const PORT = Number(process.env.PORT) || 8787;
   // On Supabase you do this once with the SQL line in supabase/schema.sql.
   const onSignup = async user => {
     const { rowCount } = await db.pool.query(
-      "update public.profiles set role = 'admin', active = true where id = $1 and not exists (select 1 from public.profiles where role = 'admin')",
+      "update public.profiles set role = 'admin', active = true, company_id = 1, platform_admin = true where id = $1 and not exists (select 1 from public.profiles where role = 'admin')",
       [user.id]);
     if (rowCount) console.log(`${user.email} is the first account, so it was made an admin.`);
   };
   const server = http.createServer(createStandIn({ pool: db.pool, minPasswordLength: 10, onSignup }));
   server.listen(PORT, '127.0.0.1', () => {
     console.log(`Lowcaps ERP (local test mode) at http://127.0.0.1:${PORT}/erp/`);
-    console.log('Create an account; the first one becomes the admin. Data is deleted when you stop (Ctrl+C).');
+    console.log('Create an account; the first one becomes Lowcaps' admin (company 1). Later accounts set up their own company. Data is deleted when you stop (Ctrl+C).');
   });
   const stop = async () => {
     server.close();

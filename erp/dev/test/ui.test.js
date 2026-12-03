@@ -21,7 +21,7 @@ before(async () => {
   if (!playwright) return;
   db = await startLocalDb({ port: 54332 });
   const onSignup = user => db.pool.query(
-    "update public.profiles set role = 'admin', active = true where id = $1 and not exists (select 1 from public.profiles where role = 'admin')",
+    "update public.profiles set role = 'admin', active = true, company_id = 1, platform_admin = true where id = $1 and not exists (select 1 from public.profiles where role = 'admin')",
     [user.id]);
   server = http.createServer(createStandIn({ pool: db.pool, minPasswordLength: 10, onSignup }));
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -53,6 +53,7 @@ async function signUp(page, name, email) {
   await page.click('text=Create an account');
   await page.fill('[name=name]', name);
   await page.fill('[name=email]', email);
+  await page.fill('[name=mobile]', '+971 50 123 4567');
   await page.fill('[name=password]', 'short');
   assert.equal(await page.$eval('[name=password]', el => el.checkValidity()), false, 'short password is refused by the form');
   await page.fill('[name=password]', 'demo-password-123');
@@ -120,19 +121,17 @@ test('full flow: sign up, approve staff, customers, contacts, activity, export',
     await admin.screenshot({ path: `${SHOTS}/list.png` });
   }
 
-  // A staff member signs up and waits for approval
+  // The admin invites a staff member, who then signs up with that email and joins straight away
+  await admin.goto(base + '#/users');
+  await admin.click('button:text("+ Invite someone")');
+  await admin.fill('dialog [name=email]', 'sami@lowcaps.test');
+  await admin.selectOption('dialog [name=role]', 'staff');
+  await admin.click('dialog button:text("Invite")');
+  await admin.waitForSelector('text=Invited sami@lowcaps.test');
+  await admin.waitForSelector('h2:text("Invited, not signed up yet")');
+  if (SHOTS) await admin.screenshot({ path: `${SHOTS}/users.png` });
   const staff = await newPage(errors, { width: 390, height: 800 });
   await signUp(staff, 'Sami Staff', 'sami@lowcaps.test');
-  await staff.waitForSelector('text=Waiting for access');
-  if (SHOTS) await staff.screenshot({ path: `${SHOTS}/pending.png` });
-
-  await admin.goto(base + '#/users');
-  await admin.waitForSelector('text=1 account without access');
-  if (SHOTS) await admin.screenshot({ path: `${SHOTS}/users.png` });
-  await admin.click('button:text("Give access")');
-  await admin.waitForSelector('text=Sami Staff now has access');
-
-  await staff.click('text=Check again');
   await staff.waitForSelector('text=Hello, Sami');
   // Staff can see the customer but not delete it, and the Users page isn't offered
   await staff.goto(base + '#/customers');
@@ -546,17 +545,18 @@ test('HR: employee role, sign in with remark when away, leave approval, payslips
   await admin.click('button:text("Save HR settings")');
   await admin.waitForSelector('text=HR settings saved');
 
-  // A new person signs up and is given the Employee (HR only) role
+  // A new person is invited with the Employee (HR only) role and signs up
+  await admin.goto(base + '#/users');
+  await admin.click('button:text("+ Invite someone")');
+  await admin.fill('dialog [name=email]', 'ravi@lowcaps.test');
+  await admin.selectOption('dialog [name=role]', 'employee');
+  await admin.click('dialog button:text("Invite")');
+  await admin.waitForSelector('text=Invited ravi@lowcaps.test');
   const emp = await newPage(errors, { width: 390, height: 844 }, { geolocation: AWAY, permissions: ['geolocation'] });
   await signUp(emp, 'Ravi Driver', 'ravi@lowcaps.test');
-  await emp.waitForSelector('text=Waiting for access');
-  await admin.goto(base + '#/users');
-  await admin.click('tr:has-text("Ravi Driver") button:text("Give access")');
-  await admin.waitForSelector('text=Ravi Driver now has access');
-  await admin.click('tr:has-text("Ravi Driver") button:text("Edit")');
-  await admin.selectOption('dialog [name=role]', 'employee');
-  await admin.click('dialog button[type=submit]');
-  await admin.waitForSelector('td:text("Employee (HR only)")');
+  await emp.waitForSelector('h2:text("Today,")');
+  await admin.reload();
+  await admin.waitForSelector('tr:has-text("Ravi Driver") td:text("Employee (HR only)")');
 
   // Manager fills in the HR record
   await admin.goto(base + '#/hr/people');
@@ -574,7 +574,7 @@ test('HR: employee role, sign in with remark when away, leave approval, payslips
   assert.ok(await admin.isVisible('strong:text("AED 4,000.00 / month")'));
 
   // The employee only sees HR; signing in 1 km away needs a remark
-  await emp.click('text=Check again');
+  await emp.reload();
   await emp.waitForSelector('h2:text("Today,")');
   assert.equal(await emp.locator('.sidebar a[href="#/customers"]').count(), 0, 'no Customers link for employees');
   await emp.goto(base + '#/customers');
@@ -1193,4 +1193,71 @@ test('menu: CRM, Operation, Finance, HR and Settings open one at a time to show 
   await admin.waitForSelector('h1:text("CRM")');
   assert.ok(await admin.isVisible('.nav a:text-is("Quotations")'));
   assert.deepEqual(errors, []);
+});
+
+test('a new customer company: sign up, set up the company, own empty data, trial banner; the owner panel ends and reactivates the trial', { skip: !playwright }, async () => {
+  const errors = [];
+  const amal = await newPage(errors);
+  await amal.goto(base);
+  await amal.click('text=Create an account');
+  await amal.fill('[name=name]', 'Amal Hassan');
+  await amal.fill('[name=email]', 'amal@amaltrading.test');
+  await amal.fill('[name=mobile]', '+971 55 123 4567');
+  await amal.fill('[name=password]', 'demo-password-123');
+  await amal.click('button[type=submit]');
+  await amal.waitForSelector('h1:text("Set up your company")');
+  if (SHOTS) await amal.screenshot({ path: `${SHOTS}/company-setup.png`, fullPage: true });
+  assert.equal(await amal.inputValue('[name=phone]'), '+971 55 123 4567', 'their mobile is suggested');
+  await amal.fill('[name=name]', 'Amal Trading');
+  await amal.fill('[name=legal_name]', 'Amal General Trading LLC');
+  await amal.selectOption('[name=industry]', 'Trading');
+  await amal.selectOption('[name=emirate]', 'Dubai');
+  await amal.fill('[name=max_users]', '3');
+  await amal.click('button:text("Start my free 30-day trial")');
+  await amal.waitForSelector('text=Welcome! Your company is ready.');
+  await amal.waitForSelector('.trial-bar:text("Free trial: 30 days left")');
+  assert.ok(await amal.isVisible('.sidebar-company:text("Amal Trading")'));
+
+  // Their own, empty company: nothing from Lowcaps
+  await amal.goto(base + '#/customers');
+  await amal.waitForSelector('h1:text("Customers")');
+  assert.equal(await amal.isVisible('text=Gulf Traders LLC'), false);
+  await amal.goto(base + '#/users');
+  await amal.waitForSelector('text=1 of 3 users in use');
+  assert.equal(await amal.locator('.nav a:text("Companies (owner)")').count(), 0, 'not the platform owner');
+  if (SHOTS) await amal.screenshot({ path: `${SHOTS}/company-users.png`, fullPage: true });
+
+  // Lowcaps (platform owner) ends the trial, then activates the company
+  const owner = await newPage(errors);
+  await signIn(owner, 'admin@lowcaps.test');
+  await owner.goto(base + '#/platform');
+  await owner.waitForSelector('td:has-text("Amal Trading")');
+  assert.ok(await owner.isVisible('tr:has-text("Amal Trading") .badge:text("Trial · 30 days left")'));
+  assert.ok(await owner.isVisible('tr:has-text("Amal Trading") a:text("+971 55 123 4567")'));
+  if (SHOTS) await owner.screenshot({ path: `${SHOTS}/platform.png`, fullPage: true });
+  await owner.click('tr:has-text("Amal Trading") button:text("Manage")');
+  const yesterday = await owner.evaluate(() => { const d = new Date(); d.setDate(d.getDate() - 1); return d.toLocaleDateString('en-CA'); });
+  await owner.fill('dialog [name=trial_ends_at]', yesterday);
+  await owner.click('dialog button:text("Save")');
+  await owner.waitForSelector('tr:has-text("Amal Trading") .badge:has-text("Trial ended")');
+
+  await amal.goto(base + '#/');
+  await amal.reload();
+  await amal.waitForSelector('.trial-ended:has-text("Your free trial ended")');
+  await amal.goto(base + '#/customers/new');
+  await amal.fill('[name=name]', 'Dubai Foods');
+  await amal.click('button:text("Create customer")');
+  await amal.waitForSelector('.form-error:has-text("free trial ended")');
+
+  await owner.click('tr:has-text("Amal Trading") button:text("Manage")');
+  await owner.selectOption('dialog [name=status]', 'active');
+  await owner.click('dialog button:text("Save")');
+  await owner.waitForSelector('tr:has-text("Amal Trading") .badge:text("Active")');
+  await amal.reload();
+  await amal.waitForSelector('[name=name]');
+  await amal.fill('[name=name]', 'Dubai Foods');
+  await amal.click('button:text("Create customer")');
+  await amal.waitForSelector('h1:text("Dubai Foods")');
+  assert.equal(await amal.locator('.trial-bar').count(), 0, 'no banner once active');
+  assert.deepEqual(errors.filter(e => !/free trial ended/.test(e)), []);
 });

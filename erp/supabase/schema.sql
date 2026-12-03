@@ -6,13 +6,83 @@
 --
 -- Design: the browser never reads or writes tables directly. Every action goes through one
 -- of the functions in the "API" section below. Each function checks who is calling
--- (auth.uid()), whether their account is active, and whether they are an admin, and
+-- (private.uid()), whether their account is active, and whether they are an admin, and
 -- validates the input. Direct table access is revoked and row level security is on with
 -- no policies, so the public "anon" key cannot reach the data by any other route.
 -- =====================================================================================
 
 create schema if not exists private;
 revoke all on schema private from public;
+
+-- The role the API functions run as: no special powers, so the row rules that keep each company to its own
+-- data apply to it (see "Keeping companies apart" at the end of this file).
+do $$
+begin
+  if not exists (select 1 from pg_roles where rolname = 'erp_api') then
+    create role erp_api nologin;
+  end if;
+end $$;
+
+-- The signed-in user's id (the "sub" claim of their token), like Supabase's auth.uid().
+create or replace function private.uid() returns uuid
+language sql stable as $$
+  select nullif(coalesce(nullif(current_setting('request.jwt.claim.sub', true), ''),
+                         nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'sub'), '')::uuid
+$$;
+
+-- The standard UAE chart of accounts for a logistics / clearing company (every new company starts with it).
+create or replace function private.standard_accounts() returns table (code text, name text, type text, subtype text, system_key text)
+language sql immutable as $$
+  select * from (values
+  ('1010', 'Cash in hand',                          'asset',     'cash',                'cash'),
+  ('1020', 'Petty cash',                            'asset',     'cash',                'petty_cash'),
+  ('1100', 'Bank - current account',                'asset',     'bank',                'bank'),
+  ('1150', 'Cheques in hand (not yet cleared)',     'asset',     'pdc',                 'pdc'),
+  ('1200', 'Accounts receivable',                   'asset',     'receivable',          'ar'),
+  ('1300', 'Customs duty & disbursements recoverable', 'asset',  'current_asset',       'disbursements'),
+  ('1350', 'Prepaid expenses',                      'asset',     'current_asset',       'prepaid'),
+  ('1360', 'Staff advances',                        'asset',     'current_asset',       null),
+  ('1400', 'VAT input (recoverable)',               'asset',     'vat_input',           'vat_input'),
+  ('1500', 'Security deposits',                     'asset',     'current_asset',       null),
+  ('1600', 'Office equipment & furniture',          'asset',     'fixed_asset',         null),
+  ('1610', 'Vehicles',                              'asset',     'fixed_asset',         null),
+  ('1690', 'Accumulated depreciation',              'asset',     'fixed_asset',         null),
+  ('2100', 'Accounts payable',                      'liability', 'payable',             'ap'),
+  ('2150', 'Customer advances',                     'liability', 'customer_advance',    'customer_advances'),
+  ('2200', 'VAT output',                            'liability', 'vat_output',          'vat_output'),
+  ('2210', 'VAT payable to FTA',                    'liability', 'current_liability',   'vat_payable'),
+  ('2300', 'Accrued expenses',                      'liability', 'current_liability',   'accruals'),
+  ('2310', 'Salaries payable',                      'liability', 'current_liability',   'salaries_payable'),
+  ('2400', 'End of service benefits provision',     'liability', 'long_term_liability', null),
+  ('3100', 'Owner''s capital',                      'equity',    'equity',              null),
+  ('3200', 'Owner''s drawings',                     'equity',    'equity',              null),
+  ('3300', 'Retained earnings',                     'equity',    'retained_earnings',   'retained_earnings'),
+  ('3900', 'Opening balance equity',                'equity',    'opening_equity',      'opening_equity'),
+  ('4100', 'Sea freight revenue',                   'income',    'revenue',             null),
+  ('4110', 'Air freight revenue',                   'income',    'revenue',             null),
+  ('4120', 'Land transport revenue',                'income',    'revenue',             null),
+  ('4130', 'Customs clearance fees',                'income',    'revenue',             null),
+  ('4140', 'Documentation fees',                    'income',    'revenue',             null),
+  ('4150', 'PRO & visa services',                   'income',    'revenue',             null),
+  ('4190', 'Other operating revenue',               'income',    'revenue',             'revenue_other'),
+  ('4900', 'Other income',                          'income',    'other_income',        null),
+  ('5100', 'Freight & carrier costs',               'expense',   'cost_of_sales',       null),
+  ('5110', 'Port & handling charges',               'expense',   'cost_of_sales',       null),
+  ('5120', 'Transport subcontractors',              'expense',   'cost_of_sales',       null),
+  ('6100', 'Salaries & wages',                      'expense',   'expense',             'salaries'),
+  ('6110', 'Staff allowances & benefits',           'expense',   'expense',             null),
+  ('6120', 'Visa & labour costs',                   'expense',   'expense',             null),
+  ('6200', 'Office rent',                           'expense',   'expense',             null),
+  ('6210', 'Utilities & telecom',                   'expense',   'expense',             null),
+  ('6300', 'Vehicle fuel & maintenance',            'expense',   'expense',             null),
+  ('6400', 'Bank charges',                          'expense',   'expense',             'bank_charges'),
+  ('6500', 'Professional fees',                     'expense',   'expense',             null),
+  ('6600', 'Office supplies & printing',            'expense',   'expense',             null),
+  ('6700', 'Depreciation',                          'expense',   'expense',             null),
+  ('6800', 'Marketing',                             'expense',   'expense',             null),
+  ('6900', 'Miscellaneous expenses',                'expense',   'expense',             null)
+  ) as x(code, name, type, subtype, system_key)
+$$;
 
 -- -------------------------------------------------------------------------------------
 -- Tables
@@ -84,7 +154,6 @@ create table if not exists public.work_types (
   active     boolean not null default true,
   created_at timestamptz not null default now()
 );
-create unique index if not exists work_types_name_key on public.work_types (lower(name));
 
 -- A piece of work a manager assigns to a team member.
 create table if not exists public.tasks (
@@ -135,7 +204,7 @@ create table if not exists public.company_settings (
   invoice_notes      text check (char_length(invoice_notes) <= 2000),
   updated_at         timestamptz not null default now()
 );
-insert into public.company_settings (id) values (1) on conflict (id) do nothing;
+insert into public.company_settings (id) select 1 where not exists (select 1 from public.company_settings);
 
 -- Running invoice numbers per type and year: PRO-2026-0001, INV-2026-0001.
 create table if not exists public.invoice_counters (
@@ -343,65 +412,12 @@ create table if not exists public.accounts (
 );
 
 insert into public.accounts (code, name, type, subtype, system_key)
-select x.code, x.name, x.type, x.subtype, x.system_key
-from (values
-  ('1010', 'Cash in hand',                          'asset',     'cash',                'cash'),
-  ('1020', 'Petty cash',                            'asset',     'cash',                'petty_cash'),
-  ('1100', 'Bank - current account',                'asset',     'bank',                'bank'),
-  ('1150', 'Cheques in hand (not yet cleared)',     'asset',     'pdc',                 'pdc'),
-  ('1200', 'Accounts receivable',                   'asset',     'receivable',          'ar'),
-  ('1300', 'Customs duty & disbursements recoverable', 'asset',  'current_asset',       'disbursements'),
-  ('1350', 'Prepaid expenses',                      'asset',     'current_asset',       'prepaid'),
-  ('1360', 'Staff advances',                        'asset',     'current_asset',       null),
-  ('1400', 'VAT input (recoverable)',               'asset',     'vat_input',           'vat_input'),
-  ('1500', 'Security deposits',                     'asset',     'current_asset',       null),
-  ('1600', 'Office equipment & furniture',          'asset',     'fixed_asset',         null),
-  ('1610', 'Vehicles',                              'asset',     'fixed_asset',         null),
-  ('1690', 'Accumulated depreciation',              'asset',     'fixed_asset',         null),
-  ('2100', 'Accounts payable',                      'liability', 'payable',             'ap'),
-  ('2150', 'Customer advances',                     'liability', 'customer_advance',    'customer_advances'),
-  ('2200', 'VAT output',                            'liability', 'vat_output',          'vat_output'),
-  ('2210', 'VAT payable to FTA',                    'liability', 'current_liability',   'vat_payable'),
-  ('2300', 'Accrued expenses',                      'liability', 'current_liability',   'accruals'),
-  ('2310', 'Salaries payable',                      'liability', 'current_liability',   'salaries_payable'),
-  ('2400', 'End of service benefits provision',     'liability', 'long_term_liability', null),
-  ('3100', 'Owner''s capital',                      'equity',    'equity',              null),
-  ('3200', 'Owner''s drawings',                     'equity',    'equity',              null),
-  ('3300', 'Retained earnings',                     'equity',    'retained_earnings',   'retained_earnings'),
-  ('3900', 'Opening balance equity',                'equity',    'opening_equity',      'opening_equity'),
-  ('4100', 'Sea freight revenue',                   'income',    'revenue',             null),
-  ('4110', 'Air freight revenue',                   'income',    'revenue',             null),
-  ('4120', 'Land transport revenue',                'income',    'revenue',             null),
-  ('4130', 'Customs clearance fees',                'income',    'revenue',             null),
-  ('4140', 'Documentation fees',                    'income',    'revenue',             null),
-  ('4150', 'PRO & visa services',                   'income',    'revenue',             null),
-  ('4190', 'Other operating revenue',               'income',    'revenue',             'revenue_other'),
-  ('4900', 'Other income',                          'income',    'other_income',        null),
-  ('5100', 'Freight & carrier costs',               'expense',   'cost_of_sales',       null),
-  ('5110', 'Port & handling charges',               'expense',   'cost_of_sales',       null),
-  ('5120', 'Transport subcontractors',              'expense',   'cost_of_sales',       null),
-  ('6100', 'Salaries & wages',                      'expense',   'expense',             'salaries'),
-  ('6110', 'Staff allowances & benefits',           'expense',   'expense',             null),
-  ('6120', 'Visa & labour costs',                   'expense',   'expense',             null),
-  ('6200', 'Office rent',                           'expense',   'expense',             null),
-  ('6210', 'Utilities & telecom',                   'expense',   'expense',             null),
-  ('6300', 'Vehicle fuel & maintenance',            'expense',   'expense',             null),
-  ('6400', 'Bank charges',                          'expense',   'expense',             'bank_charges'),
-  ('6500', 'Professional fees',                     'expense',   'expense',             null),
-  ('6600', 'Office supplies & printing',            'expense',   'expense',             null),
-  ('6700', 'Depreciation',                          'expense',   'expense',             null),
-  ('6800', 'Marketing',                             'expense',   'expense',             null),
-  ('6900', 'Miscellaneous expenses',                'expense',   'expense',             null)
-) as x(code, name, type, subtype, system_key)
+select x.code, x.name, x.type, x.subtype, x.system_key from private.standard_accounts() x
 where not exists (select 1 from public.accounts);
 
 -- Revenue account per type of work, used when a tax invoice is posted.
 alter table public.work_types add column if not exists revenue_account_id bigint references public.accounts (id) on delete set null;
-update public.work_types w set revenue_account_id = a.id
-from public.accounts a
-where w.revenue_account_id is null and a.code = case lower(w.name)
-  when 'sea freight' then '4100' when 'air freight' then '4110' when 'land transport' then '4120'
-  when 'customs clearance' then '4130' when 'documentation' then '4140' else null end;
+-- (Their income accounts are filled in near the end of this file, once every table has its company.)
 
 -- Optional income account chosen on an invoice line (otherwise worked out when posting).
 alter table public.invoice_lines add column if not exists account_id bigint references public.accounts (id) on delete set null;
@@ -738,7 +754,6 @@ create table if not exists public.departments (
   active     boolean not null default true,
   created_at timestamptz not null default now()
 );
-create unique index if not exists departments_name_key on public.departments (lower(name));
 
 alter table public.work_types add column if not exists department_id bigint references public.departments (id) on delete set null;
 
@@ -821,7 +836,6 @@ create table if not exists public.lost_reasons (
   active     boolean not null default true,
   created_at timestamptz not null default now()
 );
-create unique index if not exists lost_reasons_name_key on public.lost_reasons (lower(name));
 insert into public.lost_reasons (name)
 select x from unnest(array['Price too high', 'Went with a competitor', 'No response from customer', 'Service we don''t offer',
                            'Postponed / timing', 'Customer did it themselves', 'Other']) x
@@ -947,7 +961,6 @@ create table if not exists public.renewal_types (
   active          boolean not null default true,
   created_at      timestamptz not null default now()
 );
-create unique index if not exists renewal_types_name_key on public.renewal_types (lower(name));
 
 insert into public.renewal_types (name, interval_months, remind_days)
 select x.name, x.months, x.days
@@ -1058,20 +1071,211 @@ revoke all on public.profiles, public.customers, public.contacts, public.activit
               public.lost_reasons, public.opportunities, public.quotations, public.quotation_lines
   from public, anon, authenticated;
 
+-- =====================================================================================
+-- Companies. Every business using the ERP is a company; every row of its data carries its company_id,
+-- and row level security only ever shows a user their own company's rows (see "Keeping companies apart"
+-- at the end of this file). Lowcaps is company 1 and keeps everything that existed before companies.
+-- =====================================================================================
+
+create table if not exists public.companies (
+  id             bigint generated by default as identity primary key,
+  name           text not null check (char_length(btrim(name)) between 1 and 200),
+  legal_name     text check (char_length(legal_name) <= 200),
+  industry       text check (char_length(industry) <= 100),
+  country        text not null default 'United Arab Emirates' check (char_length(country) <= 100),
+  emirate        text check (char_length(emirate) <= 50),
+  city           text check (char_length(city) <= 100),
+  address        text check (char_length(address) <= 500),
+  phone          text check (char_length(phone) <= 30),
+  email          text check (char_length(email) <= 200),
+  trn            text check (trn ~ '^\d{15}$'),
+  vat_registered boolean not null default false,
+  status         text not null default 'trial' check (status in ('trial', 'active', 'suspended')),
+  trial_ends_at  timestamptz,
+  max_users      int not null default 5 check (max_users between 1 and 500),
+  notes          text check (char_length(notes) <= 2000),   -- the platform owner's own notes
+  created_by     uuid references public.profiles (id) on delete set null,
+  created_at     timestamptz not null default now()
+);
+
+alter table public.profiles add column if not exists company_id bigint references public.companies (id) on delete set null;
+alter table public.profiles add column if not exists mobile text check (char_length(mobile) <= 30);
+alter table public.profiles add column if not exists platform_admin boolean not null default false;
+create index if not exists profiles_company_idx on public.profiles (company_id);
+create unique index if not exists profiles_email_idx on public.profiles (lower(email)) where email <> '';
+
+-- People invited to join a company. When someone signs up with an invited email they join that company.
+create table if not exists public.invitations (
+  id          bigint generated always as identity primary key,
+  email       text not null check (email ~* '^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$'),
+  name        text check (char_length(name) <= 100),
+  role        text not null default 'staff' check (role in ('admin', 'manager', 'staff', 'employee')),
+  invited_by  uuid references public.profiles (id) on delete set null,
+  created_at  timestamptz not null default now(),
+  accepted_at timestamptz,
+  accepted_by uuid references public.profiles (id) on delete set null
+);
+
+-- Lowcaps: company 1, created once with everything that existed before (all accounts become its users;
+-- its administrators become the platform owners who can see the list of companies).
+do $$
+begin
+  if not exists (select 1 from public.companies where id = 1) then
+    insert into public.companies (id, name, legal_name, status, max_users, emirate, city, address, phone, email, trn, vat_registered)
+    values (1, coalesce((select legal_name from public.company_settings order by id limit 1), 'Lowcaps'),
+            (select legal_name from public.company_settings order by id limit 1), 'active', 100, 'Sharjah', 'Khor Fakkan',
+            (select address from public.company_settings order by id limit 1), (select phone from public.company_settings order by id limit 1),
+            (select email from public.company_settings order by id limit 1), (select trn from public.company_settings order by id limit 1),
+            coalesce((select trn is not null from public.company_settings order by id limit 1), false));
+    update public.profiles set company_id = 1 where company_id is null;
+    update public.profiles set platform_admin = true where company_id = 1 and role = 'admin';
+  end if;
+  perform setval(pg_get_serial_sequence('public.companies', 'id'), greatest((select max(id) from public.companies), 1));
+end $$;
+
+-- The signed-in user's company (or, for maintenance run from the SQL editor, the erp.company_id setting).
+-- Owned by the installer, so it can read profiles without going through the row rules it is used in.
+create or replace function private.current_company() returns bigint
+language plpgsql stable security definer set search_path = '' as $$
+declare
+  u uuid := private.uid();
+begin
+  if u is not null then
+    return (select company_id from public.profiles where id = u);
+  end if;
+  return nullif(current_setting('erp.company_id', true), '')::bigint;
+end $$;
+
+-- After a trial has ended (or the company is suspended) nothing can be added or changed; reading still works.
+create or replace function private.assert_writable() returns trigger
+language plpgsql security definer set search_path = '' as $$
+declare
+  c public.companies;
+begin
+  select * into c from public.companies where id = private.current_company();
+  if c.id is null then
+    return null;
+  end if;
+  if c.status = 'suspended' then
+    raise exception 'This company''s account is suspended. You can still view and export your data; please contact Lowcaps.' using errcode = '42501';
+  end if;
+  if c.status = 'trial' and c.trial_ends_at < now() then
+    raise exception 'Your free trial ended on %. You can still view and export your data; contact Lowcaps to continue using the ERP.',
+      to_char(c.trial_ends_at at time zone 'Asia/Dubai', 'DD Mon YYYY') using errcode = '42501';
+  end if;
+  return null;
+end $$;
+
+-- Every table of company data: company_id (filled in automatically), the row rule, the trial check.
+-- (Checks such as "debits equal credits" run straight away here, so tables can be altered after rows are stamped.)
+set constraints all immediate;
+do $$
+declare
+  t text;
+begin
+  foreach t in array array['customers', 'contacts', 'activities', 'work_types', 'tasks', 'task_updates', 'company_settings',
+    'invoice_counters', 'invoices', 'invoice_lines', 'payments', 'employees', 'attendance', 'leave_requests', 'payslips',
+    'accounts', 'journals', 'journal_lines', 'suppliers', 'bills', 'bill_lines', 'supplier_payments', 'bill_allocations',
+    'renewal_types', 'renewals', 'renewal_events', 'credit_notes', 'credit_note_lines', 'receipts', 'receivable_allocations',
+    'recurring_invoices', 'bank_imports', 'bank_statement_lines', 'petty_cash_expenses', 'departments', 'recurring_journals',
+    'schedules', 'schedule_postings', 'lost_reasons', 'opportunities', 'quotations', 'quotation_lines', 'invitations'] loop
+    execute format('alter table public.%I add column if not exists company_id bigint references public.companies (id) on delete cascade', t);
+    execute format('update public.%I set company_id = 1 where company_id is null', t);
+    execute format('alter table public.%I alter column company_id set default private.current_company()', t);
+    execute format('alter table public.%I alter column company_id set not null', t);
+    execute format('create index if not exists %I on public.%I (company_id)', t || '_company_idx', t);
+    execute format('alter table public.%I enable row level security', t);
+    execute format('drop policy if exists company_rows on public.%I', t);
+    execute format('create policy company_rows on public.%I to erp_api using (company_id = (select private.current_company())) '
+                   'with check (company_id = (select private.current_company()))', t);
+    execute format('drop trigger if exists company_writable on public.%I', t);
+    execute format('create trigger company_writable before insert or update or delete on public.%I '
+                   'for each statement execute function private.assert_writable()', t);
+  end loop;
+end $$;
+set constraints all deferred;
+
+-- People: you see the people of your own company (and yourself, before you have a company).
+alter table public.profiles enable row level security;
+drop policy if exists company_rows on public.profiles;
+create policy company_rows on public.profiles to erp_api
+  using (company_id = (select private.current_company()) or id = (select private.uid()))
+  with check (company_id = (select private.current_company()) or id = (select private.uid()));
+alter table public.companies enable row level security;
+drop policy if exists company_rows on public.companies;
+create policy company_rows on public.companies to erp_api using (id = (select private.current_company()));
+
+revoke all on public.companies, public.invitations from public, anon, authenticated;
+
+-- Numbers, codes and names are unique within a company (each company has its own INV-2026-0001).
+alter table public.company_settings drop constraint if exists company_settings_id_check;
+alter table public.company_settings alter column id drop default;
+create unique index if not exists company_settings_company_key on public.company_settings (company_id);
+do $$
+begin
+  if not exists (select 1 from pg_constraint where conname = 'invoice_counters_pkey'
+                 and conrelid = 'public.invoice_counters'::regclass and array_length(conkey, 1) = 3) then
+    alter table public.invoice_counters drop constraint if exists invoice_counters_pkey;
+    alter table public.invoice_counters add constraint invoice_counters_pkey primary key (company_id, kind, year);
+  end if;
+end $$;
+alter table public.accounts drop constraint if exists accounts_code_key;
+alter table public.accounts drop constraint if exists accounts_system_key_key;
+create unique index if not exists accounts_company_code_key on public.accounts (company_id, code);
+create unique index if not exists accounts_company_system_key on public.accounts (company_id, system_key);
+alter table public.invoices drop constraint if exists invoices_number_key;
+create unique index if not exists invoices_company_number_key on public.invoices (company_id, number);
+alter table public.journals drop constraint if exists journals_number_key;
+create unique index if not exists journals_company_number_key on public.journals (company_id, number);
+alter table public.bills drop constraint if exists bills_number_key;
+create unique index if not exists bills_company_number_key on public.bills (company_id, number);
+alter table public.supplier_payments drop constraint if exists supplier_payments_number_key;
+create unique index if not exists supplier_payments_company_number_key on public.supplier_payments (company_id, number);
+alter table public.credit_notes drop constraint if exists credit_notes_number_key;
+create unique index if not exists credit_notes_company_number_key on public.credit_notes (company_id, number);
+alter table public.receipts drop constraint if exists receipts_number_key;
+create unique index if not exists receipts_company_number_key on public.receipts (company_id, number);
+alter table public.petty_cash_expenses drop constraint if exists petty_cash_expenses_number_key;
+create unique index if not exists petty_cash_expenses_company_number_key on public.petty_cash_expenses (company_id, number);
+alter table public.quotations drop constraint if exists quotations_number_key;
+alter table public.quotations drop constraint if exists quotations_base_number_revision_key;
+create unique index if not exists quotations_company_number_key on public.quotations (company_id, number);
+create unique index if not exists quotations_company_revision_key on public.quotations (company_id, base_number, revision);
+drop index if exists public.work_types_name_key;
+create unique index if not exists work_types_company_name_key on public.work_types (company_id, lower(name));
+drop index if exists public.departments_name_key;
+create unique index if not exists departments_company_name_key on public.departments (company_id, lower(name));
+drop index if exists public.lost_reasons_name_key;
+create unique index if not exists lost_reasons_company_name_key on public.lost_reasons (company_id, lower(name));
+drop index if exists public.renewal_types_name_key;
+create unique index if not exists renewal_types_company_name_key on public.renewal_types (company_id, lower(name));
+create unique index if not exists invitations_open_key on public.invitations (company_id, lower(email)) where accepted_at is null;
+
 -- -------------------------------------------------------------------------------------
 -- New sign-ups get a profile that has no access until an admin approves it
 -- -------------------------------------------------------------------------------------
 
 create or replace function private.handle_new_user() returns trigger
 language plpgsql security definer set search_path = '' as $$
+declare
+  inv public.invitations;
 begin
-  insert into public.profiles (id, name, email)
+  insert into public.profiles (id, name, email, mobile)
   values (
     new.id,
     left(coalesce(nullif(btrim(new.raw_user_meta_data ->> 'name'), ''), split_part(new.email, '@', 1), 'User'), 100),
-    coalesce(new.email, '')
+    coalesce(new.email, ''),
+    left(nullif(btrim(new.raw_user_meta_data ->> 'mobile'), ''), 30)
   )
   on conflict (id) do nothing;
+  -- Invited by a company: join it straight away (otherwise they set up their own company after signing in).
+  select * into inv from public.invitations where lower(email) = lower(new.email) and accepted_at is null order by created_at limit 1;
+  if inv.id is not null then
+    update public.profiles set company_id = inv.company_id, role = inv.role, active = true,
+      name = coalesce(nullif(btrim(new.raw_user_meta_data ->> 'name'), ''), inv.name, name)
+    where id = new.id;
+    update public.invitations set accepted_at = now(), accepted_by = new.id where id = inv.id;
+  end if;
   return new;
 end $$;
 
@@ -1111,12 +1315,18 @@ language plpgsql stable security definer set search_path = '' as $$
 declare
   me public.profiles;
 begin
-  select * into me from public.profiles where id = auth.uid();
+  select * into me from public.profiles where id = private.uid();
   if me.id is null then
     raise exception 'Please sign in' using errcode = '28000';
   end if;
+  if me.company_id is null then
+    raise exception 'Set up your company first' using errcode = '42501';
+  end if;
   if not me.active then
     raise exception 'Your account is waiting for an administrator to give it access' using errcode = '42501';
+  end if;
+  if exists (select 1 from public.companies where id = me.company_id and status = 'suspended') then
+    raise exception 'This company''s account is suspended. Please contact Lowcaps.' using errcode = '42501';
   end if;
   return me;
 end $$;
@@ -1293,8 +1503,14 @@ end $$;
 -- The signed-in user's own profile, including whether they have access yet.
 create or replace function public.me() returns json
 language sql stable security definer set search_path = '' as $$
-  select json_build_object('id', id, 'name', name, 'email', email, 'role', role, 'active', active)
-  from public.profiles where id = auth.uid()
+  select json_build_object('id', p.id, 'name', p.name, 'email', p.email, 'mobile', p.mobile, 'role', p.role, 'active', p.active,
+    'company_id', p.company_id, 'platform_admin', p.platform_admin and p.active,
+    'company', case when c.id is not null then json_build_object('id', c.id, 'name', c.name, 'status', c.status,
+      'trial_ends_at', c.trial_ends_at, 'max_users', c.max_users, 'emirate', c.emirate,
+      'days_left', case when c.status = 'trial' then greatest(0, ceil(extract(epoch from c.trial_ends_at - now()) / 86400))::int end,
+      'read_only', c.status = 'suspended' or (c.status = 'trial' and c.trial_ends_at < now())) end)
+  from public.profiles p left join public.companies c on c.id = p.company_id
+  where p.id = private.uid()
 $$;
 
 create or replace function public.dashboard() returns json
@@ -1698,11 +1914,29 @@ declare
 begin
   if me.role = 'admin' then
     return coalesce((select json_agg(json_build_object(
-        'id', id, 'name', name, 'email', email, 'role', role, 'active', active, 'created_at', created_at)
-        order by active, lower(name)) from public.profiles), '[]');
+        'id', id, 'name', name, 'email', email, 'mobile', mobile, 'role', role, 'active', active, 'created_at', created_at)
+        order by active, lower(name)) from public.profiles where company_id = me.company_id), '[]');
   end if;
   return coalesce((select json_agg(json_build_object('id', id, 'name', name, 'role', role, 'active', active)
-      order by lower(name)) from public.profiles where active), '[]');
+      order by lower(name)) from public.profiles where active and company_id = me.company_id), '[]');
+end $$;
+
+create or replace function public.company_users() returns json
+language plpgsql stable security definer set search_path = '' as $$
+declare
+  me public.profiles := private.current_admin();
+begin
+  return json_build_object(
+    'company', (select json_build_object('name', name, 'max_users', max_users, 'status', status, 'trial_ends_at', trial_ends_at)
+                from public.companies where id = me.company_id),
+    'users', coalesce((select json_agg(json_build_object('id', id, 'name', name, 'email', email, 'mobile', mobile, 'role', role,
+                         'active', active, 'created_at', created_at) order by active desc, lower(name))
+                       from public.profiles where company_id = me.company_id), '[]'),
+    'invitations', coalesce((select json_agg(json_build_object('id', i.id, 'email', i.email, 'name', i.name, 'role', i.role,
+                               'created_at', i.created_at, 'invited_by_name', u.name) order by i.created_at desc)
+                             from public.invitations i left join public.profiles u on u.id = i.invited_by where i.accepted_at is null), '[]'),
+    'used', (select count(*) from public.profiles where company_id = me.company_id and active)
+            + (select count(*) from public.invitations where accepted_at is null));
 end $$;
 
 create or replace function public.admin_update_user(p_id uuid, p_name text, p_role text, p_active boolean) returns void
@@ -1717,8 +1951,14 @@ begin
   if p_id = me.id and (d ->> 'role' <> 'admin' or not coalesce(p_active, false)) then
     raise exception 'You cannot remove your own admin access or turn off your own account' using errcode = '22023';
   end if;
+  if coalesce(p_active, false) and not coalesce((select active from public.profiles where id = p_id), true)
+     and (select count(*) from public.profiles where company_id = me.company_id and active)
+       + (select count(*) from public.invitations where company_id = me.company_id and accepted_at is null)
+       >= (select max_users from public.companies where id = me.company_id) then
+    raise exception 'All % users of your plan are in use', (select max_users from public.companies where id = me.company_id) using errcode = '22023';
+  end if;
   update public.profiles set name = d ->> 'name', role = d ->> 'role', active = coalesce(p_active, false)
-  where id = p_id;
+  where id = p_id and company_id = me.company_id;
   if not found then
     raise exception 'User not found' using errcode = 'P0002';
   end if;
@@ -1729,10 +1969,10 @@ language plpgsql security definer set search_path = '' as $$
 declare
   d jsonb := private.clean(jsonb_build_object('name', p_name), '{"name": {"type": "text", "required": true, "max": 100}}');
 begin
-  if auth.uid() is null then
+  if private.uid() is null then
     raise exception 'Please sign in' using errcode = '28000';
   end if;
-  update public.profiles set name = d ->> 'name' where id = auth.uid();
+  update public.profiles set name = d ->> 'name' where id = private.uid();
 end $$;
 
 -- -------------------------------------------------------------------------------------
@@ -2038,7 +2278,7 @@ language plpgsql stable security definer set search_path = '' as $$
 declare
   me public.profiles := private.current_member();
 begin
-  return (select to_json(s) from public.company_settings s where id = 1);
+  return (select to_json(s) from public.company_settings s where company_id = private.current_company());
 end $$;
 
 create or replace function public.save_company_settings(p_data jsonb) returns void
@@ -2075,7 +2315,7 @@ begin
     quotation_valid_days = case when p_data ? 'quotation_valid_days' then least(greatest(coalesce((d ->> 'quotation_valid_days')::int, 30), 1), 365)
                                 else quotation_valid_days end,
     updated_at = now()
-  where id = 1;
+  where company_id = private.current_company();
 end $$;
 
 -- Next number for an invoice type in a year, e.g. INV-2026-0007. Never reused, even if an invoice is cancelled.
@@ -2086,7 +2326,7 @@ declare
   n int;
 begin
   insert into public.invoice_counters (kind, year, last) values (p_kind, y, 1)
-  on conflict (kind, year) do update set last = public.invoice_counters.last + 1
+  on conflict (company_id, kind, year) do update set last = public.invoice_counters.last + 1
   returning last into n;
   return format('%s-%s-%s', case p_kind when 'tax' then 'INV' else 'PRO' end, y, lpad(n::text, 4, '0'));
 end $$;
@@ -2155,7 +2395,7 @@ begin
     errs := errs || '{"due_date": "Can''t be before the invoice date"}';
   end if;
 
-  select * into co from public.company_settings where id = 1;
+  select * into co from public.company_settings where company_id = private.current_company();
   if v_kind = 'tax' and co.trn is null then
     raise exception 'Add Lowcaps'' TRN under Company settings before creating a tax invoice' using errcode = '22023';
   end if;
@@ -2947,7 +3187,7 @@ create or replace function private.count_leave_days(p_start date, p_end date) re
 language sql stable security definer set search_path = '' as $$
   select count(*)::int
   from generate_series(p_start, p_end, interval '1 day') as d
-  where extract(dow from d)::int <> all (coalesce((select weekend_days from public.company_settings where id = 1), '{}'::int[]))
+  where extract(dow from d)::int <> all (coalesce((select weekend_days from public.company_settings where company_id = private.current_company()), '{}'::int[]))
 $$;
 
 create or replace function private.leave_entitlement(p_profile uuid, p_kind text) returns int
@@ -2983,7 +3223,7 @@ begin
     'office_set', office_lat is not null and office_lng is not null,
     'work_start', to_char(work_start, 'HH24:MI'), 'weekend_days', weekend_days,
     'annual_leave_days', annual_leave_days, 'medical_leave_days', medical_leave_days)
-    from public.company_settings where id = 1);
+    from public.company_settings where company_id = private.current_company());
 end $$;
 
 -- Admins: office location, work start time, weekend days, default leave entitlements.
@@ -3038,7 +3278,7 @@ begin
   end if;
   update public.company_settings set office_lat = lat, office_lng = lng, office_radius_m = radius, work_start = start,
     weekend_days = weekend, annual_leave_days = annual, medical_leave_days = medical, updated_at = now()
-  where id = 1;
+  where company_id = private.current_company();
 end $$;
 
 -- Everyone: name, designation, department, email and work phone of active colleagues.
@@ -3198,7 +3438,7 @@ begin
   if char_length(remark) > 300 then
     raise exception 'Please fix the highlighted fields' using errcode = '22023', detail = '{"remark": "Keep it under 300 characters"}';
   end if;
-  select * into co from public.company_settings where id = 1;
+  select * into co from public.company_settings where company_id = private.current_company();
   if co.office_lat is not null and p_lat is not null and p_lng is not null then
     dist := round(private.distance_m(co.office_lat, co.office_lng, p_lat, p_lng));
   end if;
@@ -3251,8 +3491,8 @@ begin
   return json_build_object(
     'month', m, 'today', private.today(),
     'name', (select name from public.profiles where id = target),
-    'work_start', (select to_char(work_start, 'HH24:MI') from public.company_settings where id = 1),
-    'weekend_days', (select weekend_days from public.company_settings where id = 1),
+    'work_start', (select to_char(work_start, 'HH24:MI') from public.company_settings where company_id = private.current_company()),
+    'weekend_days', (select weekend_days from public.company_settings where company_id = private.current_company()),
     'days', coalesce((select json_agg(a order by a.work_date) from public.attendance a
                       where a.profile_id = target and a.work_date between m and m_end), '[]'),
     'leaves', coalesce((select json_agg(json_build_object('kind', l.kind, 'start_date', l.start_date, 'end_date', l.end_date))
@@ -3269,12 +3509,12 @@ declare
 begin
   return json_build_object(
     'date', d, 'today', private.today(),
-    'work_start', (select to_char(work_start, 'HH24:MI') from public.company_settings where id = 1),
-    'weekend', extract(dow from d)::int = any (coalesce((select weekend_days from public.company_settings where id = 1), '{}'::int[])),
+    'work_start', (select to_char(work_start, 'HH24:MI') from public.company_settings where company_id = private.current_company()),
+    'weekend', extract(dow from d)::int = any (coalesce((select weekend_days from public.company_settings where company_id = private.current_company()), '{}'::int[])),
     'people', coalesce((select json_agg(x order by lower(x.name)) from (
       select p.id, p.name, e.designation, a.sign_in, a.sign_out, a.in_at_office, a.in_distance_m, a.in_remark,
              a.out_at_office, a.out_distance_m, a.out_remark, a.edit_note,
-             (a.sign_in at time zone 'Asia/Dubai')::time > (select work_start from public.company_settings where id = 1) as late,
+             (a.sign_in at time zone 'Asia/Dubai')::time > (select work_start from public.company_settings where company_id = private.current_company()) as late,
              (select l.kind from public.leave_requests l where l.profile_id = p.id and l.status = 'approved'
                 and d between l.start_date and l.end_date limit 1) as on_leave
       from public.profiles p
@@ -3334,13 +3574,14 @@ begin
   end if;
   return json_build_object(
     'year', y, 'today', private.today(),
-    'weekend_days', (select weekend_days from public.company_settings where id = 1),
+    'weekend_days', (select weekend_days from public.company_settings where company_id = private.current_company()),
     'annual', private.leave_balance(target, 'annual', y),
     'medical', private.leave_balance(target, 'medical', y),
     'requests', coalesce((select json_agg(to_jsonb(l) || jsonb_build_object('decided_by_name', u.name)
                                           order by l.start_date desc, l.id desc)
                           from public.leave_requests l left join public.profiles u on u.id = l.decided_by
-                          where l.profile_id = target and extract(year from l.start_date)::int = y), '[]'));
+                          where l.profile_id = target
+                            and (extract(year from l.start_date)::int = y or (p_year is null and l.end_date >= private.today()))), '[]'));
 end $$;
 
 -- Ask for annual or medical leave (for yourself). Goes to managers for approval.
@@ -3690,7 +3931,7 @@ declare
   n int;
 begin
   insert into public.invoice_counters (kind, year, last) values ('journal', y, 1)
-  on conflict (kind, year) do update set last = public.invoice_counters.last + 1
+  on conflict (company_id, kind, year) do update set last = public.invoice_counters.last + 1
   returning last into n;
   return format('JV-%s-%s', y, lpad(n::text, 4, '0'));
 end $$;
@@ -3701,7 +3942,7 @@ create or replace function private.post_journal(p_date date, p_kind text, p_memo
                                                 p_source_type text, p_source_id bigint, p_lines jsonb, p_user uuid) returns bigint
 language plpgsql security definer set search_path = '' as $$
 declare
-  locked date := (select books_locked_until from public.company_settings where id = 1);
+  locked date := (select books_locked_until from public.company_settings where company_id = private.current_company());
   dr     numeric := 0;
   cr     numeric := 0;
   ln     jsonb;
@@ -4007,7 +4248,7 @@ declare
 begin
   return (select json_build_object('books_locked_until', books_locked_until, 'today', private.today(),
                                    'fy_start', private.fy_start(private.today()))
-          from public.company_settings where id = 1);
+          from public.company_settings where company_id = private.current_company());
 end $$;
 
 -- Close the books up to a date (nothing can be posted on or before it). Empty reopens them.
@@ -4019,7 +4260,7 @@ begin
   if p_date > private.today() then
     raise exception 'You can''t close the books for a future date' using errcode = '22023';
   end if;
-  update public.company_settings set books_locked_until = p_date where id = 1;
+  update public.company_settings set books_locked_until = p_date where company_id = private.current_company();
 end $$;
 
 -- Manual journal entry. p_data: entry_date, kind (journal | adjustment | accrual | prepayment | opening),
@@ -4389,7 +4630,7 @@ declare
 begin
   return json_build_object(
     'today', t, 'month_start', m, 'fy_start', fy, 'quarter_start', q,
-    'books_locked_until', (select books_locked_until from public.company_settings where id = 1),
+    'books_locked_until', (select books_locked_until from public.company_settings where company_id = private.current_company()),
     'cash', public.cash_accounts(),
     'receivables', (select coalesce(sum(l.debit - l.credit), 0) from public.journal_lines l where l.account_id = private.acct('ar')),
     'advances', (select coalesce(sum(l.credit - l.debit), 0) from public.journal_lines l where l.account_id = private.acct('customer_advances')),
@@ -4441,7 +4682,7 @@ declare
   n int;
 begin
   insert into public.invoice_counters (kind, year, last) values (p_kind, y, 1)
-  on conflict (kind, year) do update set last = public.invoice_counters.last + 1
+  on conflict (company_id, kind, year) do update set last = public.invoice_counters.last + 1
   returning last into n;
   return format('%s-%s-%s', p_prefix, y, lpad(n::text, 4, '0'));
 end $$;
@@ -5016,7 +5257,7 @@ begin
       'allocations', coalesce((select jsonb_agg(jsonb_build_object('id', al.id, 'bill_id', b.id, 'number', b.number, 'supplier_ref', b.supplier_ref,
           'amount', al.amount) order by al.id) from public.bill_allocations al join public.bills b on b.id = al.bill_id where al.payment_id = p.id), '[]'),
       'journal_id', (select id from public.journals where source_type = 'supplier_payment' and source_id = p.id and reverses_id is null order by id limit 1)),
-    'company', (select json_build_object('legal_name', legal_name, 'address', address, 'trn', trn) from public.company_settings where id = 1))
+    'company', (select json_build_object('legal_name', legal_name, 'address', address, 'trn', trn) from public.company_settings where company_id = private.current_company()))
   into r
   from public.supplier_payments p join public.suppliers s on s.id = p.supplier_id join public.accounts a on a.id = p.account_id
   left join public.profiles u on u.id = p.created_by
@@ -5041,7 +5282,7 @@ begin
   where l.supplier_id = p_supplier and l.account_id = private.acct('ap') and j.entry_date < f;
   return json_build_object('from', f, 'to', t, 'opening', opening,
     'supplier', (select to_jsonb(s) from public.suppliers s where s.id = p_supplier),
-    'company', (select json_build_object('legal_name', legal_name, 'address', address, 'trn', trn) from public.company_settings where id = 1),
+    'company', (select json_build_object('legal_name', legal_name, 'address', address, 'trn', trn) from public.company_settings where company_id = private.current_company()),
     'lines', coalesce((select json_agg(x order by x.entry_date, x.journal_id) from (
       select j.id as journal_id, j.entry_date, j.number, j.kind, j.memo, j.reference, l.debit, l.credit,
              opening + sum(l.credit - l.debit) over (order by j.entry_date, j.id, l.id) as balance
@@ -5124,7 +5365,7 @@ begin
     )
     select json_build_object(
       'from', f, 'to', t,
-      'emirate', 'Sharjah',
+      'emirate', coalesce((select emirate from public.companies where id = private.current_company()), 'Sharjah'),
       'box1',  json_build_object('amount', coalesce(sum(net) filter (where side = 'sale' and vat_code = 'standard'), 0),
                                  'vat', coalesce(sum(vat) filter (where side = 'sale' and vat_code = 'standard'), 0)),
       'box3',  json_build_object('amount', coalesce(sum(net) filter (where side = 'purchase' and vat_code = 'reverse_charge'), 0),
@@ -5298,7 +5539,7 @@ language plpgsql security definer set search_path = '' as $$
 declare
   jid bigint;
 begin
-  jid := private.post_journal(greatest(r.received_on, inv.issue_date, coalesce((select books_locked_until + 1 from public.company_settings where id = 1), r.received_on)),
+  jid := private.post_journal(greatest(r.received_on, inv.issue_date, coalesce((select books_locked_until + 1 from public.company_settings where company_id = private.current_company()), r.received_on)),
     'receipt', format('%s set against %s - %s', r.number, inv.number, inv.customer_name), r.number, 'receipt', r.id,
     jsonb_build_array(
       jsonb_build_object('account_id', private.acct('customer_advances'), 'debit', p_amount, 'credit', 0, 'customer_id', r.customer_id),
@@ -5366,7 +5607,7 @@ begin
   end if;
 
   select * into cust from public.customers where id = inv.customer_id;
-  select * into co from public.company_settings where id = 1;
+  select * into co from public.company_settings where company_id = private.current_company();
   if p_id is null then
     insert into public.credit_notes (number, invoice_id, customer_id, customer_name, customer_address, customer_trn, customer_email, supplier,
                                      issue_date, reason, notes, subtotal, vat_total, total, created_by)
@@ -5410,7 +5651,7 @@ begin
   if cn.status <> 'draft' then
     raise exception 'Only a draft can be issued' using errcode = '22023';
   end if;
-  select * into co from public.company_settings where id = 1;
+  select * into co from public.company_settings where company_id = private.current_company();
   if co.trn is null then
     raise exception 'Add Lowcaps'' TRN under Company settings before issuing a tax credit note' using errcode = '22023';
   end if;
@@ -5778,7 +6019,7 @@ declare
 begin
   select json_build_object('today', private.today(),
     'company', (select json_build_object('legal_name', legal_name, 'address', address, 'trn', trn, 'phone', phone, 'email', email)
-                from public.company_settings where id = 1),
+                from public.company_settings where company_id = private.current_company()),
     'receipt', to_jsonb(r) || jsonb_build_object(
       'customer_name', c.name, 'customer_trn', c.trn, 'customer_address', concat_ws(E'\n', c.address, c.city, c.country),
       'account', (select code || ' · ' || name from public.accounts where id = r.account_id),
@@ -5891,7 +6132,7 @@ begin
                                      'address', concat_ws(E'\n', c.address, c.city, c.country)),
       'company', (select json_build_object('legal_name', legal_name, 'address', address, 'trn', trn, 'phone', phone, 'email', email,
                                            'account_name', account_name, 'bank_name', bank_name, 'iban', iban, 'swift', swift)
-                  from public.company_settings where id = 1),
+                  from public.company_settings where company_id = private.current_company()),
       'lines', coalesce((select json_agg(x order by x.entry_date, x.journal_id) from (
         select p.*, coalesce(
                  case p.source_type when 'invoice' then (select number from public.invoices where id = p.source_id)
@@ -7368,7 +7609,7 @@ begin
   if errs <> '{}' then
     raise exception 'Please fix the highlighted fields' using errcode = '22023', detail = errs::text;
   end if;
-  select * into co from public.company_settings where id = 1;
+  select * into co from public.company_settings where company_id = private.current_company();
   if p_id is null then
     base := private.next_doc_number('quotation', 'QUO', (d ->> 'issue_date')::date);
     insert into public.quotations (base_number, revision, number, customer_id, opportunity_id, issue_date, valid_until, subject, attention,
@@ -7838,16 +8079,220 @@ begin
         where o.stage = 'lost' and o.closed_on between f and t group by 1) x), '[]')));
 end $$;
 
+
+-- -------------------------------------------------------------------------------------
+-- API: companies (sign-up, setting up a company, inviting people) and the platform owner's panel
+-- -------------------------------------------------------------------------------------
+
+-- A new company's starting data: invoice details, the standard chart of accounts, types of work (with income
+-- accounts and departments), renewal types and lost reasons.
+create or replace function private.seed_company(p_company bigint, p_data jsonb) returns void
+language plpgsql security definer set search_path = '' as $$
+begin
+  insert into public.company_settings (id, company_id, legal_name, address, phone, email, trn)
+  values (p_company::int, p_company, coalesce(nullif(btrim(p_data ->> 'legal_name'), ''), p_data ->> 'name'),
+          concat_ws(E'\n', nullif(btrim(p_data ->> 'address'), ''), nullif(concat_ws(', ', nullif(btrim(p_data ->> 'city'), ''), nullif(btrim(p_data ->> 'emirate'), '')), ''),
+                    coalesce(nullif(btrim(p_data ->> 'country'), ''), 'United Arab Emirates')),
+          p_data ->> 'phone', p_data ->> 'email', p_data ->> 'trn');
+  insert into public.accounts (company_id, code, name, type, subtype, system_key)
+  select p_company, a.code, a.name, a.type, a.subtype, a.system_key from private.standard_accounts() a;
+  update public.accounts set system_key = 'accum_depreciation' where company_id = p_company and code = '1690';
+  update public.accounts set system_key = 'eosb' where company_id = p_company and code = '2400';
+  insert into public.departments (company_id, name)
+  select p_company, x from unnest(array['Freight forwarding', 'Customs clearance', 'Transport', 'PRO services', 'Administration']) x;
+  insert into public.work_types (company_id, name, revenue_account_id, department_id)
+  select p_company, w.name, (select id from public.accounts where company_id = p_company and code = w.code),
+         (select id from public.departments where company_id = p_company and name = w.dept)
+  from (values ('Sea freight', '4100', 'Freight forwarding'), ('Air freight', '4110', 'Freight forwarding'),
+               ('Land transport', '4120', 'Transport'), ('Customs clearance', '4130', 'Customs clearance'),
+               ('Documentation', '4140', 'Customs clearance'), ('Other', null, null)) as w(name, code, dept);
+  insert into public.renewal_types (company_id, name, interval_months, remind_days)
+  select p_company, x.name, x.months, x.days
+  from (values ('VAT return filing', 3, 15), ('Trade license renewal', 12, 30), ('Residence visa renewal', 24, 30),
+               ('Emirates ID renewal', 24, 30), ('Corporate tax return', 12, 30), ('Other', 12, 30)) as x(name, months, days);
+  insert into public.lost_reasons (company_id, name)
+  select p_company, x from unnest(array['Price too high', 'Went with a competitor', 'No response from customer', 'Service we don''t offer',
+                                        'Postponed / timing', 'Customer did it themselves', 'Other']) x;
+end $$;
+
+-- Set up the signed-in person's company (when they signed up without an invitation). They become its administrator,
+-- and it starts a 30-day free trial. Returns the company id.
+create or replace function public.create_company(p_data jsonb) returns bigint
+language plpgsql security definer set search_path = '' as $$
+declare
+  u    uuid := private.uid();
+  me   public.profiles;
+  d    jsonb := private.clean(p_data, '{
+    "name":           {"type": "text", "required": true, "max": 200},
+    "legal_name":     {"type": "text", "max": 200},
+    "industry":       {"type": "text", "required": true, "max": 100},
+    "country":        {"type": "text", "max": 100, "default": "United Arab Emirates"},
+    "emirate":        {"type": "text", "max": 50},
+    "city":           {"type": "text", "max": 100},
+    "address":        {"type": "text", "max": 500},
+    "phone":          {"type": "text", "required": true, "max": 30, "format": "phone"},
+    "email":          {"type": "text", "max": 200, "format": "email"},
+    "trn":            {"type": "text", "format": "trn"},
+    "vat_registered": {"type": "bool"},
+    "max_users":      {"type": "int", "required": true}
+  }');
+  cid  bigint;
+begin
+  if u is null then
+    raise exception 'Please sign in' using errcode = '28000';
+  end if;
+  select * into me from public.profiles where id = u for update;
+  if me.id is null then
+    raise exception 'Please sign in' using errcode = '28000';
+  end if;
+  if me.company_id is not null then
+    raise exception 'Your account already belongs to a company' using errcode = '22023';
+  end if;
+  if (d ->> 'max_users')::int not between 1 and 100 then
+    raise exception 'Please fix the highlighted fields' using errcode = '22023', detail = '{"max_users": "Between 1 and 100 users"}';
+  end if;
+  if (d ->> 'vat_registered')::boolean and d ->> 'trn' is null then
+    raise exception 'Please fix the highlighted fields' using errcode = '22023', detail = '{"trn": "Enter the TRN of a VAT registered company"}';
+  end if;
+  insert into public.companies (name, legal_name, industry, country, emirate, city, address, phone, email, trn, vat_registered,
+                                status, trial_ends_at, max_users, created_by)
+  values (d ->> 'name', d ->> 'legal_name', d ->> 'industry', d ->> 'country', d ->> 'emirate', d ->> 'city', d ->> 'address',
+          d ->> 'phone', coalesce(d ->> 'email', me.email), d ->> 'trn', (d ->> 'vat_registered')::boolean,
+          'trial', now() + interval '30 days', (d ->> 'max_users')::int, u)
+  returning id into cid;
+  perform private.seed_company(cid, d || jsonb_build_object('email', coalesce(d ->> 'email', me.email)));
+  update public.profiles set company_id = cid, role = 'admin', active = true where id = u;
+  return cid;
+end $$;
+
+-- Invite someone to the company (administrators). Someone who already signed up without a company joins
+-- straight away; otherwise they join when they sign up with this email. Returns 'joined' or 'invited'.
+create or replace function public.invite_user(p_email text, p_role text, p_name text default null) returns text
+language plpgsql security definer set search_path = '' as $$
+declare
+  me    public.profiles := private.current_admin();
+  d     jsonb := private.clean(jsonb_build_object('email', p_email, 'role', p_role, 'name', p_name), '{
+    "email": {"type": "text", "required": true, "max": 200, "format": "email"},
+    "role":  {"type": "enum", "required": true, "values": ["admin", "manager", "staff", "employee"]},
+    "name":  {"type": "text", "max": 100}
+  }');
+  c     public.companies;
+  other public.profiles;
+  used  int;
+begin
+  select * into c from public.companies where id = me.company_id;
+  select (select count(*) from public.profiles where company_id = c.id and active)
+       + (select count(*) from public.invitations where company_id = c.id and accepted_at is null) into used;
+  if used >= c.max_users then
+    raise exception 'All % users of your plan are in use. Turn off someone''s access, cancel an invitation, or ask Lowcaps for more users.', c.max_users
+      using errcode = '22023';
+  end if;
+  if exists (select 1 from public.invitations where company_id = c.id and accepted_at is null and lower(email) = lower(d ->> 'email')) then
+    raise exception 'Please fix the highlighted fields' using errcode = '22023', detail = '{"email": "Already invited"}';
+  end if;
+  select * into other from public.profiles where lower(email) = lower(d ->> 'email');
+  if other.id is not null then
+    if other.company_id = c.id then
+      raise exception 'Please fix the highlighted fields' using errcode = '22023', detail = '{"email": "Already a user of your company"}';
+    elsif other.company_id is not null then
+      raise exception 'Please fix the highlighted fields' using errcode = '22023', detail = '{"email": "This email is already used by another company"}';
+    end if;
+    update public.profiles set company_id = c.id, role = d ->> 'role', active = true where id = other.id;
+    insert into public.invitations (company_id, email, name, role, invited_by, accepted_at, accepted_by)
+    values (c.id, lower(d ->> 'email'), d ->> 'name', d ->> 'role', me.id, now(), other.id);
+    return 'joined';
+  end if;
+  insert into public.invitations (company_id, email, name, role, invited_by)
+  values (c.id, lower(d ->> 'email'), d ->> 'name', d ->> 'role', me.id);
+  return 'invited';
+end $$;
+
+create or replace function public.cancel_invitation(p_id bigint) returns void
+language plpgsql security definer set search_path = '' as $$
+declare
+  me public.profiles := private.current_admin();
+begin
+  delete from public.invitations where id = p_id and accepted_at is null;
+  if not found then
+    raise exception 'Invitation not found' using errcode = 'P0002';
+  end if;
+end $$;
+
+-- ---------- platform owner (Lowcaps) ----------
+
+create or replace function private.is_platform_admin() returns boolean
+language sql stable security definer set search_path = '' as $$
+  select coalesce((select platform_admin and active from public.profiles where id = private.uid()), false)
+$$;
+
+create or replace function public.platform_companies() returns json
+language plpgsql stable security definer set search_path = '' as $$
+begin
+  if not private.is_platform_admin() then
+    raise exception 'Only the platform owner can see this' using errcode = '42501';
+  end if;
+  return coalesce((select json_agg(x order by x.created_at desc) from (
+    select c.id, c.name, c.legal_name, c.industry, c.emirate, c.phone, c.email, c.status, c.trial_ends_at, c.max_users, c.created_at, c.notes,
+           c.status = 'suspended' or (c.status = 'trial' and c.trial_ends_at < now()) as read_only,
+           (select count(*) from public.profiles p where p.company_id = c.id and p.active) as users,
+           (select count(*) from public.invitations i where i.company_id = c.id and i.accepted_at is null) as invited,
+           (select json_build_object('name', p.name, 'email', p.email, 'mobile', p.mobile) from public.profiles p where p.id = c.created_by) as owner,
+           (select max(j.created_at) from public.journals j where j.company_id = c.id) as last_entry,
+           (select count(*) from public.invoices i where i.company_id = c.id) as invoices
+    from public.companies c) x), '[]');
+end $$;
+
+-- Extend a trial, activate, suspend, or change the number of users. p_data: status, trial_ends_at, max_users, notes
+create or replace function public.platform_update_company(p_id bigint, p_data jsonb) returns void
+language plpgsql security definer set search_path = '' as $$
+declare
+  d jsonb := private.clean(p_data, '{
+    "status":        {"type": "enum", "required": true, "values": ["trial", "active", "suspended"]},
+    "trial_ends_at": {"type": "date"},
+    "max_users":     {"type": "int", "required": true},
+    "notes":         {"type": "text", "max": 2000}
+  }');
+begin
+  if not private.is_platform_admin() then
+    raise exception 'Only the platform owner can do this' using errcode = '42501';
+  end if;
+  if (d ->> 'max_users')::int not between 1 and 500 then
+    raise exception 'Please fix the highlighted fields' using errcode = '22023', detail = '{"max_users": "Between 1 and 500"}';
+  end if;
+  if d ->> 'status' = 'trial' and d ->> 'trial_ends_at' is null then
+    raise exception 'Please fix the highlighted fields' using errcode = '22023', detail = '{"trial_ends_at": "Pick the last day of the trial"}';
+  end if;
+  update public.companies set status = d ->> 'status',
+    trial_ends_at = case when d ->> 'trial_ends_at' is not null then ((d ->> 'trial_ends_at')::date + 1)::timestamp at time zone 'Asia/Dubai' else trial_ends_at end,
+    max_users = (d ->> 'max_users')::int, notes = d ->> 'notes'
+  where id = p_id;
+  if not found then
+    raise exception 'Company not found' using errcode = 'P0002';
+  end if;
+end $$;
+
+create or replace function public.update_my_mobile(p_mobile text) returns void
+language plpgsql security definer set search_path = '' as $$
+declare
+  d jsonb := private.clean(jsonb_build_object('mobile', p_mobile), '{"mobile": {"type": "text", "required": true, "max": 30, "format": "phone"}}');
+begin
+  if private.uid() is null then
+    raise exception 'Please sign in' using errcode = '28000';
+  end if;
+  update public.profiles set mobile = d ->> 'mobile' where id = private.uid();
+end $$;
+
 -- Revenue account for the standard types of work (where not chosen yet).
 update public.work_types w set revenue_account_id = a.id
 from public.accounts a
-where w.revenue_account_id is null and a.code = case lower(w.name)
+where w.revenue_account_id is null and a.company_id = w.company_id and a.code = case lower(w.name)
   when 'sea freight' then '4100' when 'air freight' then '4110' when 'land transport' then '4120'
   when 'customs clearance' then '4130' when 'documentation' then '4140' else null end;
 
 -- Departments for the standard types of work (only while no type of work has a department yet).
 update public.work_types w set department_id = d.id from public.departments d
-where w.department_id is null and not exists (select 1 from public.work_types x where x.department_id is not null)
+where w.department_id is null and d.company_id = w.company_id
+  and not exists (select 1 from public.work_types x where x.department_id is not null and x.company_id = w.company_id)
   and d.name = case lower(w.name)
     when 'sea freight' then 'Freight forwarding' when 'air freight' then 'Freight forwarding'
     when 'land transport' then 'Transport' when 'customs clearance' then 'Customs clearance'
@@ -7858,6 +8303,7 @@ do $$
 declare
   r record;
 begin
+  perform set_config('erp.company_id', '1', true);  -- older records all belong to Lowcaps
   for r in select i.id from public.invoices i
            where i.kind = 'tax' and i.status in ('sent', 'paid')
              and not exists (select 1 from public.journals j where j.source_type = 'invoice' and j.source_id = i.id)
@@ -8070,11 +8516,51 @@ begin
     'public.list_all_contacts(text)',
     'public.list_lost(date, date)',
     'public.crm_dashboard()',
-    'public.crm_report(date, date)'
+    'public.crm_report(date, date)',
+    'public.create_company(jsonb)',
+    'public.invite_user(text, text, text)',
+    'public.cancel_invitation(bigint)',
+    'public.company_users()',
+    'public.platform_companies()',
+    'public.platform_update_company(bigint, jsonb)',
+    'public.update_my_mobile(text)'
   ] loop
     execute format('revoke all on function %s from public, anon', fn);
     execute format('grant execute on function %s to authenticated', fn);
   end loop;
+end $$;
+
+-- -------------------------------------------------------------------------------------
+-- Keeping companies apart: every API function runs as "erp_api", which has no power to bypass the row rules,
+-- so each call only ever reads and writes the caller's own company's rows. The few functions that must look
+-- across companies (who is signed in, signing up, setting up a company, inviting, the platform owner's panel)
+-- stay with the installer and check the caller themselves.
+-- -------------------------------------------------------------------------------------
+grant erp_api to current_user;
+grant usage on schema public, private to erp_api;
+grant select, insert, update, delete on all tables in schema public to erp_api;
+grant usage, select on all sequences in schema public to erp_api;
+grant execute on all functions in schema private to erp_api;
+do $$
+declare
+  f    record;
+  keep text[] := array['private.uid()', 'private.current_company()', 'private.assert_writable()', 'private.handle_new_user()',
+    'private.handle_user_email_change()', 'private.seed_company(bigint, jsonb)', 'private.standard_accounts()',
+    'public.create_company(jsonb)', 'public.invite_user(text, text, text)', 'private.is_platform_admin()',
+    'public.platform_companies()', 'public.platform_update_company(bigint, jsonb)', 'public.update_my_mobile(text)', 'public.me()'];
+begin
+  for f in select format('%s.%s(%s)', n.nspname, p.proname, oidvectortypes(p.proargtypes)) as sig, p.oid
+           from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+           where n.nspname in ('public', 'private') and p.prokind = 'f'
+             and p.proowner = (select oid from pg_roles where rolname = current_user)
+             and not exists (select 1 from pg_depend dep where dep.objid = p.oid and dep.deptype = 'e') loop
+    if not (f.sig = any (keep)) then
+      execute format('alter function %s owner to erp_api', f.oid::regprocedure);
+    end if;
+  end loop;
+  if exists (select 1 from pg_roles where rolname = 'erp_api' and (rolsuper or rolbypassrls)) then
+    raise exception 'erp_api must not be able to bypass row level security';
+  end if;
 end $$;
 
 -- Make the API pick up the new functions straight away.
