@@ -147,6 +147,9 @@ async function rpc(fn, args = {}) {
     // Session is missing or expired: go back to the sign-in page.
     state.user = null;
     location.hash = '#/login';
+  } else if (error.code === '42501' && /Set up your company first|suspended/.test(error.message) && state.user) {
+    state.user = null;
+    setTimeout(render);
   } else if (error.code === '42501' && /waiting for an administrator/.test(error.message) && state.user) {
     state.user.active = false;
     setTimeout(render);
@@ -282,7 +285,8 @@ const NAV_GROUPS = [
     ['#/hr/attendance', 'follow_up', 'Attendance', 'hr-attendance'], ['#/hr/leave', 'meeting', 'Leave', 'hr-leave'],
     ['#/hr/payslips', 'invoice', 'Payslips', 'hr-payslips'], ['#/hr/people', 'users', 'Team', 'hr-people']] },
   { key: 'settings', label: 'Settings', icon: 'gear', home: '#/work-types', homeKey: 'work-types', show: () => isManager(), items: [
-    ['#/work-types', 'tag', 'Types', 'work-types'], ['#/users', 'key', 'Users', 'users', 'admin'], ['#/settings', 'gear', 'Company settings', 'settings', 'admin']] },
+    ['#/work-types', 'tag', 'Types', 'work-types'], ['#/users', 'key', 'Users', 'users', 'admin'], ['#/settings', 'gear', 'Company settings', 'settings', 'admin'],
+    ['#/platform', 'box', 'Companies (owner)', 'platform', 'platform']] },
 ];
 
 const navGroupOf = key => {
@@ -296,7 +300,8 @@ function navGroups(active, link, isAdmin) {
   return NAV_GROUPS.filter(g => g.show()).map(g => {
     const open = g.key === current;
     const items = h('div', { class: 'nav-items', id: `nav-${g.key}`, hidden: !open },
-      g.items.filter(i => i[4] !== 'admin' || isAdmin).map(([href, ic, label, key]) => link(href, ic, label, key)));
+      g.items.filter(i => (i[4] !== 'admin' || isAdmin) && (i[4] !== 'platform' || state.user.platform_admin))
+        .map(([href, ic, label, key]) => link(href, ic, label, key)));
     const head = h('a', {
       class: 'nav-group', href: g.home, 'aria-expanded': String(open), 'aria-controls': `nav-${g.key}`,
       'aria-current': active === g.homeKey && !g.items.some(i => i[3] === active) ? 'page' : null,
@@ -337,10 +342,11 @@ function layout(active, ...content) {
       h('div', { class: 'sidebar-user' },
         h('strong', {}, state.user.name),
         h('span', { class: 'muted' }, ROLE_LABEL[state.user.role] || state.user.role),
+        state.user.company && h('span', { class: 'sidebar-company' }, state.user.company.name),
         h('div', { class: 'row' },
           h('a', { href: '#/account' }, 'Account'),
           h('button', { onclick: logout }, 'Log out')))),
-    h('main', { class: 'main', id: 'main' }, ...content));
+    h('main', { class: 'main', id: 'main' }, trialBar(), ...content));
   return shell;
 }
 
@@ -394,6 +400,7 @@ function viewSignup() {
   const form = handleForm(h('form', { class: 'form' },
     field('Your name', input('name', '', { required: true, autocomplete: 'name', autofocus: true, maxlength: 100 })),
     field('Work email', input('email', '', { type: 'email', required: true, autocomplete: 'username' })),
+    field('Mobile number', input('mobile', '', { type: 'tel', required: true, autocomplete: 'tel', maxlength: 30, placeholder: '+971 50 123 4567' })),
     field('Password', input('password', '', { type: 'password', required: true, autocomplete: 'new-password', minlength: MIN_PASSWORD }),
       { hint: `At least ${MIN_PASSWORD} characters.` }),
     h('button', { class: 'btn btn-primary', type: 'submit' }, 'Create account')),
@@ -402,7 +409,7 @@ function viewSignup() {
     const { data: res, error } = await sb.auth.signUp({
       email: data.email.trim(),
       password: data.password,
-      options: { data: { name: data.name.trim() }, emailRedirectTo: pageUrl() },
+      options: { data: { name: data.name.trim(), mobile: data.mobile.trim() }, emailRedirectTo: pageUrl() },
     });
     if (error) throw authError(error);
     if (!res.session) {
@@ -415,7 +422,7 @@ function viewSignup() {
     render();
   });
   return authCard('Create an account',
-    'For Lowcaps staff. After you sign up, an administrator needs to give your account access.',
+    'Start a free 30-day trial for your company. If your company already uses Lowcaps ERP and invited you, sign up with the email they invited.',
     form, authLinks(h('a', { href: '#/login' }, 'Already have an account? Sign in')));
 }
 
@@ -6238,9 +6245,86 @@ function userDialog(u, refresh) {
   }));
 }
 
+// ---------- companies: setting one up, users and invitations, the platform owner's panel ----------
+
+const INDUSTRIES = ['Logistics & freight forwarding', 'Customs clearance', 'Transport', 'Trading', 'Contracting & construction',
+  'Professional services', 'Retail', 'Manufacturing', 'Other'];
+const EMIRATES = ['Abu Dhabi', 'Dubai', 'Sharjah', 'Ajman', 'Umm Al Quwain', 'Ras Al Khaimah', 'Fujairah'];
+const COMPANY_STATUS = { trial: 'Trial', active: 'Active', suspended: 'Suspended' };
+
+function viewCreateCompany() {
+  const vat = h('input', { type: 'checkbox', name: 'vat_registered' });
+  const trnField = field('TRN (15 digits)', input('trn', '', { inputmode: 'numeric', maxlength: 20, placeholder: 'If VAT registered' }));
+  const form = handleForm(h('form', { class: 'form' },
+    h('div', { class: 'form-grid' },
+      field('Company name', input('name', '', { required: true, maxlength: 200, autofocus: true, placeholder: 'As your customers know it' })),
+      field('Legal name (on invoices)', input('legal_name', '', { maxlength: 200, placeholder: 'e.g. Amal General Trading LLC' })),
+      field('Industry', select('industry', '', [['', 'Pick one…'], ...INDUSTRIES.map(x => [x, x])], { required: true })),
+      field('Emirate', select('emirate', 'Dubai', EMIRATES.map(x => [x, x]))),
+      field('City / area', input('city', '', { maxlength: 100 })),
+      field('Company phone', input('phone', state.user.mobile || '', { type: 'tel', required: true, maxlength: 30 })),
+      field('Address', input('address', '', { maxlength: 500, placeholder: 'Office, building, street' }), { full: true }),
+      field('Company email', input('email', state.user.email, { type: 'email', maxlength: 200 })),
+      field('How many people will use the ERP?', input('max_users', 5, { type: 'number', min: 1, max: 100, required: true }),
+        { hint: 'Including you. You can ask for more later.' })),
+    h('label', { class: 'check' }, vat, 'VAT registered'),
+    trnField,
+    h('div', { class: 'btn-row' },
+      h('button', { class: 'btn btn-primary', type: 'submit' }, 'Start my free 30-day trial'),
+      h('button', { class: 'btn btn-secondary', type: 'button', onclick: logout }, 'Log out'))),
+  async data => {
+    await rpc('create_company', { p_data: data });
+    state.user = null;
+    toast('Welcome! Your company is ready.');
+    location.hash = '#/';
+    render();
+  });
+  return h('div', { class: 'auth auth-wide' },
+    h('div', { class: 'card' },
+      h('div', { class: 'brand' }, h('span', { class: 'logo-mark' }, 'L'), h('span', {}, 'Lowcaps', h('small', {}, 'ERP'))),
+      h('h1', {}, 'Set up your company'),
+      h('p', { class: 'muted' }, `Hi ${state.user.name}. Tell us about your business and start a free 30-day trial: customers, CRM, quotations, invoices, finance, VAT and HR, ready to use. You'll be its administrator and can invite your team.`),
+      form,
+      h('p', { class: 'notice' }, `Joining your company's ERP instead? Ask its administrator to invite ${state.user.email} (Settings → Users), then `,
+        h('button', { class: 'linkish', onclick: () => { state.user = null; render(); } }, 'check again'), '.')));
+}
+
+function trialBar() {
+  const c = state.user && state.user.company;
+  if (!c) return null;
+  if (c.read_only) {
+    return h('div', { class: 'trial-bar trial-ended', role: 'status' },
+      c.status === 'suspended' ? 'This company\'s account is suspended. ' : `Your free trial ended on ${fmtDate(c.trial_ends_at)}. `,
+      'You can still view and export your data, but not add or change anything. Contact Lowcaps to continue.');
+  }
+  if (c.status === 'trial') {
+    return h('div', { class: `trial-bar${c.days_left <= 5 ? ' trial-soon' : ''}`, role: 'status' },
+      `Free trial: ${c.days_left} day${c.days_left === 1 ? '' : 's'} left (until ${fmtDate(c.trial_ends_at)}).`);
+  }
+  return null;
+}
+
+function inviteDialog(refresh) {
+  const dlg = openDialog('Invite someone', handleForm(h('form', { class: 'form' },
+    h('p', { class: 'muted' }, 'They sign up on the ERP\'s page with this email and join your company straight away, with the role you choose.'),
+    field('Email', input('email', '', { type: 'email', required: true, maxlength: 200, autofocus: true })),
+    field('Name (optional)', input('name', '', { maxlength: 100 })),
+    field('Role', select('role', 'staff', ROLE_OPTIONS),
+      { hint: 'Employees only see HR (attendance, leave, payslips). Team members use the whole ERP. Managers also assign tasks, approve leave, confirm work and use Finance. Administrators also manage users and company settings.' }),
+    h('div', { class: 'btn-row' },
+      h('button', { class: 'btn btn-primary', type: 'submit' }, 'Invite'),
+      h('button', { class: 'btn btn-secondary', type: 'button', onclick: () => dlg.close() }, 'Cancel'))),
+  async data => {
+    const res = await rpc('invite_user', { p_email: data.email, p_role: data.role, p_name: data.name || null });
+    dlg.close();
+    toast(res === 'joined' ? `${data.email} already had an account and has joined your company` : `Invited ${data.email}. Ask them to sign up with this email.`);
+    refresh();
+  }));
+}
+
 async function viewUsers() {
   if (state.user.role !== 'admin') return viewNotFound();
-  await loadUsers();
+  const d = await rpc('company_users');
   const refresh = () => render();
   const giveAccess = async u => {
     try {
@@ -6249,20 +6333,91 @@ async function viewUsers() {
       refresh();
     } catch (e) { toast(e.message, true); }
   };
-  const waiting = state.users.filter(u => !u.active).length;
+  const full = d.used >= d.company.max_users;
+  const signupLink = location.origin + location.pathname + '#/signup';
   return layout('users',
-    pageHead('Users', 'Staff create their own account on the sign-in page ("Create an account"). Then give them access here.'),
-    waiting > 0 && h('p', { class: 'notice' }, `${waiting} account${waiting > 1 ? 's' : ''} without access. Only give access to people you recognise.`),
+    pageHead('Users', `${d.used} of ${d.company.max_users} users in use (people with access and open invitations)`, [
+      h('button', { class: 'btn btn-secondary', onclick: async () => {
+        try { await navigator.clipboard.writeText(signupLink); toast('Sign-up link copied'); } catch { toast(signupLink); }
+      } }, 'Copy sign-up link'),
+      h('button', { class: 'btn btn-primary', disabled: full, onclick: () => inviteDialog(refresh) }, '+ Invite someone'),
+    ]),
+    full && h('p', { class: 'notice' }, 'All users of your plan are in use. Turn off someone\'s access or cancel an invitation to invite someone else, or contact Lowcaps for more users.'),
+    d.invitations.length > 0 && h('section', { class: 'card' }, h('h2', {}, 'Invited, not signed up yet'),
+      h('ul', { class: 'list' }, d.invitations.map(i => h('li', {},
+        h('div', { class: 'grow' }, h('div', { class: 'body' }, i.name ? `${i.name} · ${i.email}` : i.email),
+          h('div', { class: 'meta' }, `${ROLE_LABEL[i.role]} · invited ${fmtDate(i.created_at, true)}${i.invited_by_name ? ' by ' + i.invited_by_name : ''}`)),
+        h('button', { class: 'btn btn-secondary btn-sm', onclick: async () => {
+          try { await rpc('cancel_invitation', { p_id: i.id }); toast('Invitation cancelled'); refresh(); } catch (e) { toast(e.message, true); }
+        } }, 'Cancel'))))),
     h('section', { class: 'card' }, h('div', { class: 'table-wrap' }, h('table', {},
-      h('thead', {}, h('tr', {}, h('th', {}, 'Name'), h('th', {}, 'Email'), h('th', {}, 'Role'), h('th', {}, 'Access'), h('th', {}, ''))),
-      h('tbody', {}, state.users.map(u => h('tr', {},
+      h('thead', {}, h('tr', {}, h('th', {}, 'Name'), h('th', {}, 'Email'), h('th', { class: 'hide-sm' }, 'Mobile'), h('th', {}, 'Role'), h('th', {}, 'Access'), h('th', {}, ''))),
+      h('tbody', {}, d.users.map(u => h('tr', {},
         h('td', {}, h('strong', {}, u.name), u.id === state.user.id && h('span', { class: 'muted' }, ' (you)')),
         h('td', {}, u.email),
+        h('td', { class: 'hide-sm' }, u.mobile ? h('a', { href: `tel:${u.mobile.replace(/[^+\d]/g, '')}` }, u.mobile) : '—'),
         h('td', {}, ROLE_LABEL[u.role] || u.role),
         h('td', {}, u.active ? h('span', { class: 'badge badge-active' }, 'Yes') : h('span', { class: 'badge badge-lead' }, 'No access')),
         h('td', {}, h('div', { class: 'btn-row' },
           !u.active && h('button', { class: 'btn btn-primary btn-sm', onclick: () => giveAccess(u) }, 'Give access'),
           h('button', { class: 'btn btn-secondary btn-sm', onclick: () => userDialog(u, refresh) }, 'Edit'))))))))));
+}
+
+function companyStatusBadge(c) {
+  if (c.status === 'suspended') return h('span', { class: 'badge inv-cancelled' }, 'Suspended');
+  if (c.status === 'active') return h('span', { class: 'badge inv-paid' }, 'Active');
+  if (c.read_only) return h('span', { class: 'badge badge-overdue' }, `Trial ended ${fmtDate(c.trial_ends_at)}`);
+  const days = Math.max(0, Math.ceil((Date.parse(c.trial_ends_at) - Date.now()) / 86400000));
+  return h('span', { class: 'badge inv-sent' }, `Trial · ${days} day${days === 1 ? '' : 's'} left`);
+}
+
+function platformDialog(c) {
+  const status = select('status', c.status, Object.entries(COMPANY_STATUS));
+  const endField = field('Trial ends on', input('trial_ends_at', c.trial_ends_at ? new Date(Date.parse(c.trial_ends_at) - 86400000).toLocaleDateString('en-CA') : '', { type: 'date' }),
+    { hint: 'The last day they can add and change things.' });
+  const sync = () => { endField.hidden = status.value !== 'trial'; };
+  status.addEventListener('change', sync);
+  const dlg = openDialog(`Manage ${c.name}`, handleForm(h('form', { class: 'form' },
+    h('div', { class: 'form-grid' },
+      field('Status', status, { hint: 'Trial: full use until the end date, then view only. Active: paying customer. Suspended: no access.' }),
+      endField,
+      field('Users allowed', input('max_users', c.max_users, { type: 'number', min: 1, max: 500, required: true })),
+      field('Your notes (only you see these)', textarea('notes', c.notes, { rows: 2, maxlength: 2000 }), { full: true })),
+    h('div', { class: 'btn-row' },
+      h('button', { class: 'btn btn-primary', type: 'submit' }, 'Save'),
+      h('button', { class: 'btn btn-secondary', type: 'button', onclick: () => dlg.close() }, 'Cancel'))),
+  async data => {
+    await rpc('platform_update_company', { p_id: c.id, p_data: data });
+    dlg.close();
+    toast('Saved');
+    render();
+  }));
+  sync();
+}
+
+async function viewPlatform() {
+  if (!state.user.platform_admin) return viewNotFound();
+  const rows = await rpc('platform_companies');
+  const trials = rows.filter(c => c.status === 'trial' && !c.read_only).length;
+  const ended = rows.filter(c => c.status === 'trial' && c.read_only).length;
+  const header = ['Company', 'Industry', 'Emirate', 'Owner', 'Owner email', 'Owner mobile', 'Status', 'Trial ends', 'Users', 'Allowed', 'Invoices', 'Signed up'];
+  const exportRows = rows.map(c => [c.name, c.industry || '', c.emirate || '', c.owner ? c.owner.name : '', c.owner ? c.owner.email : '', c.owner ? c.owner.mobile || '' : '',
+    COMPANY_STATUS[c.status], c.trial_ends_at ? fmtDate(c.trial_ends_at) : '', c.users, c.max_users, c.invoices, fmtDate(c.created_at)]);
+  return layout('platform',
+    pageHead('Companies', `${rows.length} companies · ${trials} on trial · ${ended} trial ended`,
+      exportButtons('Companies', 'Companies using Lowcaps ERP', fmtDate(localToday()), header, exportRows, [8, 9, 10])),
+    h('p', { class: 'muted' }, 'Everyone who has set up a company. Only you (the platform owner) see this page; you never see inside their data.'),
+    h('section', { class: 'card' }, h('div', { class: 'table-wrap' }, h('table', {},
+      h('thead', {}, h('tr', {}, h('th', {}, 'Company'), h('th', {}, 'Owner'), h('th', {}, 'Status'), h('th', { class: 'num' }, 'Users'),
+        h('th', { class: 'hide-sm' }, 'Last activity'), h('th', {}, ''))),
+      h('tbody', {}, rows.map(c => h('tr', { class: c.status === 'suspended' ? 'row-off' : '' },
+        h('td', {}, h('strong', {}, c.name), h('div', { class: 'meta muted' }, [c.industry, c.emirate, `since ${fmtDate(c.created_at)}`].filter(Boolean).join(' · '))),
+        h('td', {}, c.owner ? [c.owner.name, h('div', { class: 'meta' },
+          h('a', { href: `mailto:${c.owner.email}` }, c.owner.email), c.owner.mobile && [' · ', h('a', { href: `tel:${c.owner.mobile.replace(/[^+\d]/g, '')}` }, c.owner.mobile)])] : '—'),
+        h('td', {}, companyStatusBadge(c), c.notes && h('div', { class: 'meta muted' }, c.notes)),
+        h('td', { class: 'num' }, `${c.users}${c.invited ? ` (+${c.invited})` : ''} / ${c.max_users}`),
+        h('td', { class: 'hide-sm' }, c.last_entry ? fmtDate(c.last_entry, true) : h('span', { class: 'muted' }, '—'), h('div', { class: 'meta muted' }, `${c.invoices} invoices`)),
+        h('td', {}, c.id !== state.user.company_id ? h('button', { class: 'btn btn-secondary btn-sm', onclick: () => platformDialog(c) }, 'Manage') : h('span', { class: 'muted' }, 'Your company')))))))));
 }
 
 // ---------- account ----------
@@ -6291,9 +6446,18 @@ function viewAccount() {
     pwForm.reset();
     toast('Password changed');
   });
+  const mobileForm = handleForm(h('form', { class: 'form narrow' },
+    field('Mobile number', input('mobile', state.user.mobile || '', { type: 'tel', required: true, maxlength: 30 })),
+    h('div', {}, h('button', { class: 'btn btn-primary', type: 'submit' }, 'Save mobile'))),
+  async data => {
+    await rpc('update_my_mobile', { p_mobile: data.mobile });
+    state.user.mobile = data.mobile.trim();
+    toast('Mobile number saved');
+  });
   return layout(null,
     pageHead('Account', state.user.email),
     h('section', { class: 'card' }, h('h2', {}, 'Your name'), nameForm),
+    h('section', { class: 'card' }, h('h2', {}, 'Mobile number'), mobileForm),
     h('section', { class: 'card' }, h('h2', {}, 'Change password'), pwForm));
 }
 
@@ -6337,7 +6501,8 @@ async function render() {
       else if (!state.user) {
         view = (publicPages[path] || viewLogin)();
         if (!publicPages[path]) history.replaceState(null, '', '#/login');
-      } else if (!state.user.active) view = viewPending();
+      } else if (!state.user.company_id) view = viewCreateCompany();
+      else if (!state.user.active) view = viewPending();
       else if (publicPages[path]) { location.hash = isEmployee() ? '#/hr' : '#/'; return; }
       else if (isEmployee() && !path.startsWith('/hr') && path !== '/account') { location.hash = '#/hr'; return; }
       else if (path === '/hr') view = await viewMyHr();
@@ -6354,6 +6519,7 @@ async function render() {
       else if ((m = path.match(/^\/customers\/(\d+)$/))) view = await viewCustomer(Number(m[1]));
       else if ((m = path.match(/^\/customers\/(\d+)\/edit$/))) view = await viewCustomerEdit(Number(m[1]));
       else if (path === '/users') view = await viewUsers();
+      else if (path === '/platform') view = await viewPlatform();
       else if (path === '/account') view = viewAccount();
       else if (path === '/tasks') view = await viewTasks(params);
       else if (path === '/tasks/new') view = await viewTaskNew(params);
