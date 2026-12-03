@@ -1251,6 +1251,12 @@ drop index if exists public.renewal_types_name_key;
 create unique index if not exists renewal_types_company_name_key on public.renewal_types (company_id, lower(name));
 create unique index if not exists invitations_open_key on public.invitations (company_id, lower(email)) where accepted_at is null;
 
+-- Which parts of the ERP a company uses (the platform owner switches them on and off; all on by default).
+alter table public.companies add column if not exists modules text[] not null default '{crm,tasks,renewals,invoices,finance,hr}';
+alter table public.companies drop constraint if exists companies_modules_check;
+alter table public.companies add constraint companies_modules_check
+  check (modules <@ '{crm,tasks,renewals,invoices,finance,hr}'::text[]);
+
 -- -------------------------------------------------------------------------------------
 -- New sign-ups get a profile that has no access until an admin approves it
 -- -------------------------------------------------------------------------------------
@@ -1506,7 +1512,7 @@ language sql stable security definer set search_path = '' as $$
   select json_build_object('id', p.id, 'name', p.name, 'email', p.email, 'mobile', p.mobile, 'role', p.role, 'active', p.active,
     'company_id', p.company_id, 'platform_admin', p.platform_admin and p.active,
     'company', case when c.id is not null then json_build_object('id', c.id, 'name', c.name, 'status', c.status,
-      'trial_ends_at', c.trial_ends_at, 'max_users', c.max_users, 'emirate', c.emirate,
+      'trial_ends_at', c.trial_ends_at, 'max_users', c.max_users, 'emirate', c.emirate, 'modules', c.modules,
       'days_left', case when c.status = 'trial' then greatest(0, ceil(extract(epoch from c.trial_ends_at - now()) / 86400))::int end,
       'read_only', c.status = 'suspended' or (c.status = 'trial' and c.trial_ends_at < now())) end)
   from public.profiles p left join public.companies c on c.id = p.company_id
@@ -8232,7 +8238,7 @@ begin
     raise exception 'Only the platform owner can see this' using errcode = '42501';
   end if;
   return coalesce((select json_agg(x order by x.created_at desc) from (
-    select c.id, c.name, c.legal_name, c.industry, c.emirate, c.phone, c.email, c.status, c.trial_ends_at, c.max_users, c.created_at, c.notes,
+    select c.id, c.name, c.legal_name, c.industry, c.emirate, c.phone, c.email, c.status, c.trial_ends_at, c.max_users, c.created_at, c.notes, c.modules,
            c.status = 'suspended' or (c.status = 'trial' and c.trial_ends_at < now()) as read_only,
            (select count(*) from public.profiles p where p.company_id = c.id and p.active) as users,
            (select count(*) from public.invitations i where i.company_id = c.id and i.accepted_at is null) as invited,
@@ -8242,7 +8248,8 @@ begin
     from public.companies c) x), '[]');
 end $$;
 
--- Extend a trial, activate, suspend, or change the number of users. p_data: status, trial_ends_at, max_users, notes
+-- Extend a trial, activate, suspend, change the number of users or the modules switched on.
+-- p_data: status, trial_ends_at, max_users, notes, modules (optional: an array of crm, tasks, renewals, invoices, finance, hr)
 create or replace function public.platform_update_company(p_id bigint, p_data jsonb) returns void
 language plpgsql security definer set search_path = '' as $$
 declare
@@ -8261,6 +8268,16 @@ begin
   end if;
   if d ->> 'status' = 'trial' and d ->> 'trial_ends_at' is null then
     raise exception 'Please fix the highlighted fields' using errcode = '22023', detail = '{"trial_ends_at": "Pick the last day of the trial"}';
+  end if;
+  if p_data ? 'modules' then
+    if jsonb_typeof(p_data -> 'modules') <> 'array' or exists (
+         select 1 from jsonb_array_elements_text(p_data -> 'modules') m where m not in ('crm', 'tasks', 'renewals', 'invoices', 'finance', 'hr')) then
+      raise exception 'Please fix the highlighted fields' using errcode = '22023', detail = '{"modules": "Unknown module"}';
+    end if;
+    if jsonb_array_length(p_data -> 'modules') = 0 then
+      raise exception 'Please fix the highlighted fields' using errcode = '22023', detail = '{"modules": "Switch on at least one module"}';
+    end if;
+    update public.companies set modules = array(select distinct m from jsonb_array_elements_text(p_data -> 'modules') m order by 1) where id = p_id;
   end if;
   update public.companies set status = d ->> 'status',
     trial_ends_at = case when d ->> 'trial_ends_at' is not null then ((d ->> 'trial_ends_at')::date + 1)::timestamp at time zone 'Asia/Dubai' else trial_ends_at end,
