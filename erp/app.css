@@ -424,3 +424,27 @@ td.center, th.center { text-align: center; }
 
 .modules-box { border: 1px solid var(--color-border); border-radius: 8px; padding: 0.6rem 0.9rem; display: grid; gap: 0.35rem; margin: 0; }
 .modules-box legend { font-weight: 600; padding: 0 0.3rem; }
+
+/* finance controls */
+td.flag { font-weight: 600; }
+td.flag-good { color: var(--color-success); background: #e7f5ec; }
+td.flag-bad { color: var(--color-error); background: #fbeceb; }
+.progress { height: 0.6rem; background: var(--color-surface-alt); border-radius: 999px; overflow: hidden; margin: 0 0 1rem; }
+.progress-fill { display: block; height: 100%; background: var(--color-primary); }
+.close-tick { width: 1.7rem; height: 1.7rem; flex: none; border-radius: 50%; border: 2px solid var(--color-border); background: var(--color-bg); color: transparent; cursor: pointer; font-weight: 700; }
+.close-tick.ticked { background: var(--color-primary); border-color: var(--color-primary); color: var(--color-on-primary); }
+.close-tick:disabled { cursor: default; }
+.badge.close-blocked { background: #f9e1df; color: #9a2a22; }
+.badge.close-complete, .badge.close-not_needed { background: #dff3e6; color: #1e6b3e; }
+.badge.close-in_progress { background: #fff4d6; color: #7a5a00; }
+.check-mark { width: 1.6rem; height: 1.6rem; flex: none; display: inline-grid; place-items: center; border-radius: 50%; font-weight: 700; }
+.check-ok { background: #dff3e6; color: #1e6b3e; }
+.check-warning { background: #fff4d6; color: #7a5a00; }
+.check-error { background: #f9e1df; color: #9a2a22; }
+.check-figures { font-size: 0.85rem; text-align: right; }
+.notice-bad { border-color: var(--color-error); background: #fbeceb; }
+.budget-grid input { width: 6.5rem; text-align: right; }
+.budget-grid .bud-name { min-width: 14rem; }
+.audit-changes { font-size: 0.82rem; max-width: 34rem; overflow-wrap: anywhere; }
+.nowrap { white-space: nowrap; }
+.controls-box { border: 1px solid var(--color-border); border-radius: 8px; padding: 0.6rem 0.9rem; }

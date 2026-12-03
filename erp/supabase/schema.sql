@@ -1258,6 +1258,150 @@ alter table public.companies add constraint companies_modules_check
   check (modules <@ '{crm,tasks,renewals,invoices,finance,hr}'::text[]);
 
 -- -------------------------------------------------------------------------------------
+-- Finance controls: month-end close, budgets, journal approval, audit trail
+-- -------------------------------------------------------------------------------------
+
+alter table public.company_settings add column if not exists journal_approval boolean not null default false;
+alter table public.company_settings add column if not exists variance_pct int not null default 10 check (variance_pct between 1 and 100);
+alter table public.company_settings add column if not exists variance_amount numeric(14, 2) not null default 1000 check (variance_amount >= 0);
+alter table public.journals add column if not exists approved_by uuid references public.profiles (id) on delete set null;
+
+-- One month's close: its checklist and who closed it.
+create table if not exists public.close_periods (
+  id         bigint generated always as identity primary key,
+  company_id bigint not null default private.current_company() references public.companies (id) on delete cascade,
+  period     date not null check (extract(day from period) = 1),
+  status     text not null default 'open' check (status in ('open', 'closed')),
+  notes      text check (char_length(notes) <= 2000),
+  started_by uuid references public.profiles (id) on delete set null,
+  started_at timestamptz not null default now(),
+  closed_by  uuid references public.profiles (id) on delete set null,
+  closed_at  timestamptz,
+  unique (company_id, period)
+);
+create table if not exists public.close_tasks (
+  id           bigint generated always as identity primary key,
+  company_id   bigint not null default private.current_company() references public.companies (id) on delete cascade,
+  period_id    bigint not null references public.close_periods (id) on delete cascade,
+  position     int not null,
+  day          text not null,
+  title        text not null check (char_length(btrim(title)) between 1 and 300),
+  check_key    text,
+  owner_id     uuid references public.profiles (id) on delete set null,
+  status       text not null default 'not_started' check (status in ('not_started', 'in_progress', 'blocked', 'complete', 'not_needed')),
+  blocker      text check (char_length(blocker) <= 500),
+  notes        text check (char_length(notes) <= 1000),
+  completed_by uuid references public.profiles (id) on delete set null,
+  completed_at timestamptz
+);
+create index if not exists close_tasks_period_idx on public.close_tasks (period_id);
+
+-- Budget: an amount per income or expense account per month.
+create table if not exists public.budgets (
+  id         bigint generated always as identity primary key,
+  company_id bigint not null default private.current_company() references public.companies (id) on delete cascade,
+  year       int not null check (year between 2000 and 2100),
+  account_id bigint not null references public.accounts (id) on delete cascade,
+  month      int not null check (month between 1 and 12),
+  amount     numeric(14, 2) not null default 0,
+  unique (company_id, year, account_id, month)
+);
+
+-- Manual journals waiting for a second person's approval (when the company switches approval on).
+create table if not exists public.journal_drafts (
+  id            bigint generated always as identity primary key,
+  company_id    bigint not null default private.current_company() references public.companies (id) on delete cascade,
+  data          jsonb not null,
+  memo          text not null,
+  entry_date    date not null,
+  total         numeric(14, 2) not null,
+  status        text not null default 'pending' check (status in ('pending', 'approved', 'rejected')),
+  submitted_by  uuid references public.profiles (id) on delete set null,
+  submitted_at  timestamptz not null default now(),
+  decided_by    uuid references public.profiles (id) on delete set null,
+  decided_at    timestamptz,
+  decision_note text check (char_length(decision_note) <= 1000),
+  journal_id    bigint references public.journals (id) on delete set null
+);
+
+-- Who did what: written by triggers on the important tables (never changed or deleted by the ERP).
+create table if not exists public.audit_log (
+  id         bigint generated always as identity primary key,
+  company_id bigint not null references public.companies (id) on delete cascade,
+  at         timestamptz not null default now(),
+  user_id    uuid references public.profiles (id) on delete set null,
+  action     text not null check (action in ('insert', 'update', 'delete')),
+  entity     text not null,
+  entity_id  text,
+  reference  text,
+  changes    text
+);
+create index if not exists audit_log_company_at_idx on public.audit_log (company_id, at desc);
+
+do $$
+declare
+  t text;
+begin
+  foreach t in array array['close_periods', 'close_tasks', 'budgets', 'journal_drafts'] loop
+    execute format('alter table public.%I enable row level security', t);
+    execute format('drop policy if exists company_rows on public.%I', t);
+    execute format('create policy company_rows on public.%I to erp_api using (company_id = (select private.current_company())) '
+                   'with check (company_id = (select private.current_company()))', t);
+    execute format('drop trigger if exists company_writable on public.%I', t);
+    execute format('create trigger company_writable before insert or update or delete on public.%I '
+                   'for each statement execute function private.assert_writable()', t);
+  end loop;
+end $$;
+alter table public.audit_log enable row level security;
+drop policy if exists company_rows on public.audit_log;
+create policy company_rows on public.audit_log for select to erp_api using (company_id = (select private.current_company()));
+revoke all on public.close_periods, public.close_tasks, public.budgets, public.journal_drafts, public.audit_log from public, anon, authenticated;
+
+-- The audit trail: one line per insert, change or delete, with what changed.
+create or replace function private.audit() returns trigger
+language plpgsql security definer set search_path = '' as $$
+declare
+  n       jsonb := case when tg_op = 'DELETE' then null else to_jsonb(new) end;
+  o       jsonb := case when tg_op = 'INSERT' then null else to_jsonb(old) end;
+  r       jsonb := coalesce(n, o);
+  cid     bigint := coalesce((r ->> 'company_id')::bigint, case when tg_table_name = 'companies' then (r ->> 'id')::bigint end);
+  changes text;
+begin
+  if cid is null then
+    return null;
+  end if;
+  if tg_op = 'UPDATE' then
+    select string_agg(format('%s: %s → %s', k, coalesce(left(o ->> k, 80), '—'), coalesce(left(n ->> k, 80), '—')), '; ' order by k) into changes
+    from jsonb_object_keys(n) k
+    where k not in ('updated_at', 'amount_paid', 'amount_allocated', 'amount_applied', 'paid_at', 'posted_side', 'supplier', 'lines', 'data')
+      and (o -> k) is distinct from (n -> k);
+    if changes is null then
+      return null;
+    end if;
+  elsif tg_op = 'INSERT' then
+    changes := concat_ws(' · ', r ->> 'memo', r ->> 'customer_name', r ->> 'payee', r ->> 'name',
+                         case when r ? 'total' then 'AED ' || (r ->> 'total') when r ? 'amount' then 'AED ' || (r ->> 'amount') end);
+  else
+    changes := concat_ws(' · ', r ->> 'memo', r ->> 'customer_name', r ->> 'name', case when r ? 'amount' then 'AED ' || (r ->> 'amount') end);
+  end if;
+  insert into public.audit_log (company_id, user_id, action, entity, entity_id, reference, changes)
+  values (cid, private.uid(), lower(tg_op), tg_table_name, r ->> 'id',
+          coalesce(r ->> 'number', r ->> 'code', r ->> 'email', r ->> 'period', r ->> 'name'), left(changes, 2000));
+  return null;
+end $$;
+
+do $$
+declare
+  t text;
+begin
+  foreach t in array array['journals', 'invoices', 'payments', 'bills', 'supplier_payments', 'receipts', 'credit_notes', 'petty_cash_expenses',
+                           'accounts', 'company_settings', 'profiles', 'employees', 'payslips', 'journal_drafts', 'close_periods', 'companies'] loop
+    execute format('drop trigger if exists audit_trail on public.%I', t);
+    execute format('create trigger audit_trail after insert or update or delete on public.%I for each row execute function private.audit()', t);
+  end loop;
+end $$;
+
+-- -------------------------------------------------------------------------------------
 -- New sign-ups get a profile that has no access until an admin approves it
 -- -------------------------------------------------------------------------------------
 
@@ -2304,7 +2448,10 @@ declare
     "payment_terms_days": {"type": "int"},
     "invoice_notes":      {"type": "text", "max": 2000},
     "quotation_terms":    {"type": "text", "max": 3000},
-    "quotation_valid_days": {"type": "int"}
+    "quotation_valid_days": {"type": "int"},
+    "journal_approval":   {"type": "bool"},
+    "variance_pct":       {"type": "int"},
+    "variance_amount":    {"type": "text", "max": 20}
   }');
 begin
   if coalesce((d ->> 'payment_terms_days')::int, 0) > 365 then
@@ -2320,6 +2467,10 @@ begin
     quotation_terms = case when p_data ? 'quotation_terms' then d ->> 'quotation_terms' else quotation_terms end,
     quotation_valid_days = case when p_data ? 'quotation_valid_days' then least(greatest(coalesce((d ->> 'quotation_valid_days')::int, 30), 1), 365)
                                 else quotation_valid_days end,
+    journal_approval = case when p_data ? 'journal_approval' then (d ->> 'journal_approval')::boolean else journal_approval end,
+    variance_pct = case when p_data ? 'variance_pct' then least(greatest(coalesce((d ->> 'variance_pct')::int, 10), 1), 100) else variance_pct end,
+    variance_amount = case when p_data ? 'variance_amount' then greatest(coalesce(nullif(regexp_replace(d ->> 'variance_amount', '[^0-9.]', '', 'g'), '')::numeric, 1000), 0)
+                           else variance_amount end,
     updated_at = now()
   where company_id = private.current_company();
 end $$;
@@ -4295,6 +4446,10 @@ declare
   tcr   numeric := 0;
   v_id  bigint;
 begin
+  if coalesce((select journal_approval from public.company_settings), false)
+     and coalesce(current_setting('erp.approving_journal', true), '') <> '1' then
+    raise exception 'Manual journals need a second person''s approval in your company: submit it for approval' using errcode = '42501';
+  end if;
   if jsonb_typeof(p_data -> 'lines') <> 'array' or jsonb_array_length(p_data -> 'lines') < 2 then
     raise exception 'Please fix the highlighted fields' using errcode = '22023', detail = '{"lines": "Add at least two lines"}';
   end if;
@@ -8310,7 +8465,7 @@ language sql immutable as $$
     'payments', 'credit_notes', 'credit_note_lines', 'receipts', 'receivable_allocations', 'recurring_invoices', 'renewals', 'renewal_events',
     'suppliers', 'bills', 'bill_lines', 'supplier_payments', 'bill_allocations', 'journals', 'journal_lines', 'recurring_journals',
     'schedules', 'schedule_postings', 'bank_imports', 'bank_statement_lines', 'petty_cash_expenses', 'employees', 'attendance',
-    'leave_requests', 'payslips', 'invitations']
+    'leave_requests', 'payslips', 'invitations', 'close_periods', 'close_tasks', 'budgets', 'journal_drafts', 'audit_log']
 $$;
 
 -- Everything a company has, for its administrators to keep a copy (only their own company: the row rules see to that).
@@ -8354,6 +8509,510 @@ begin
               from public.profiles), '[]')) || tables;
   return json_build_object('format', 'lowcaps-erp-backup', 'version', 1, 'scope', 'all companies', 'exported_at', now(),
     'exported_by', (select email from public.profiles where id = private.uid()), 'tables', tables);
+end $$;
+
+
+-- -------------------------------------------------------------------------------------
+-- API: finance controls (managers; settings and locking: administrators)
+-- -------------------------------------------------------------------------------------
+
+-- ---------- ledger checks ----------
+
+-- Does the ledger agree with the documents behind it? Each check: key, title, ledger, expected, difference, status, detail.
+-- Manual journals posted straight to a control account are counted as "expected" (shown in the detail).
+create or replace function public.ledger_checks() returns json
+language plpgsql stable security definer set search_path = '' as $$
+declare
+  me     public.profiles := private.current_manager();
+  t      date := private.today();
+  q      date := date_trunc('quarter', t)::date;
+  res    jsonb := '[]';
+  gl     numeric;
+  sub    numeric;
+  man    numeric;
+  dr     numeric;
+  cr     numeric;
+  v      json;
+  b      record;
+  rec    json;
+  add_check jsonb;
+begin
+  -- 1. Debits equal credits
+  select coalesce(sum(debit), 0), coalesce(sum(credit), 0) into dr, cr from public.journal_lines;
+  res := res || jsonb_build_object('key', 'balanced', 'title', 'Debits equal credits', 'ledger', dr, 'expected', cr, 'difference', dr - cr,
+    'status', case when dr = cr then 'ok' else 'error' end, 'detail', 'Every entry must balance; the ledger as a whole too.');
+
+  -- 2. Receivables = unpaid tax invoices less unused credit notes (+ manual entries)
+  select coalesce(sum(l.debit - l.credit), 0), coalesce(sum(l.debit - l.credit) filter (where j.source_type is null), 0) into gl, man
+  from public.journal_lines l join public.journals j on j.id = l.journal_id where l.account_id = private.acct('ar');
+  select coalesce((select sum(total - amount_paid) from public.invoices where kind = 'tax' and status in ('sent', 'paid')), 0)
+       - coalesce((select sum(total - amount_applied) from public.credit_notes where status = 'issued'), 0) into sub;
+  res := res || jsonb_build_object('key', 'receivables', 'title', 'Receivables agree with unpaid invoices', 'link', '#/finance/reports?report=ar',
+    'ledger', gl, 'expected', sub + man, 'difference', gl - sub - man, 'status', case when gl = sub + man then 'ok' else 'error' end,
+    'detail', format('Unpaid tax invoices less unused credit notes AED %s%s.', to_char(sub, 'FM999,999,999,990.00'),
+      case when man <> 0 then format(', plus manual journals AED %s', to_char(man, 'FM999,999,999,990.00')) else '' end));
+
+  -- 3. Customer advances = receipts not yet set against invoices + payments on proformas (+ manual entries)
+  select coalesce(sum(l.credit - l.debit), 0), coalesce(sum(l.credit - l.debit) filter (where j.source_type is null), 0) into gl, man
+  from public.journal_lines l join public.journals j on j.id = l.journal_id where l.account_id = private.acct('customer_advances');
+  select coalesce((select sum(private.receipt_unallocated(id)) from public.receipts), 0)
+       + coalesce((select sum(amount) from public.payments where posted_side = 'advance' and cheque_status is distinct from 'bounced'), 0) into sub;
+  res := res || jsonb_build_object('key', 'advances', 'title', 'Customer advances agree with unused receipts', 'link', '#/finance/receipts?status=unallocated',
+    'ledger', gl, 'expected', sub + man, 'difference', gl - sub - man, 'status', case when gl = sub + man then 'ok' else 'error' end,
+    'detail', format('Receipts not yet set against invoices and payments on proformas AED %s%s.', to_char(sub, 'FM999,999,999,990.00'),
+      case when man <> 0 then format(', plus manual journals AED %s', to_char(man, 'FM999,999,999,990.00')) else '' end));
+
+  -- 4. Payables = unpaid bills less unused supplier credits and advances (+ manual entries)
+  select coalesce(sum(l.credit - l.debit), 0), coalesce(sum(l.credit - l.debit) filter (where j.source_type is null), 0) into gl, man
+  from public.journal_lines l join public.journals j on j.id = l.journal_id where l.account_id = private.acct('ap');
+  select coalesce((select sum(total - amount_allocated) from public.bills where kind = 'bill' and status = 'posted'), 0)
+       - coalesce((select sum(total - amount_allocated) from public.bills where kind = 'credit_note' and status = 'posted'), 0)
+       - coalesce((select sum(private.payment_unallocated(id)) from public.supplier_payments where status = 'posted'), 0) into sub;
+  res := res || jsonb_build_object('key', 'payables', 'title', 'Payables agree with unpaid bills', 'link', '#/finance/reports?report=ap',
+    'ledger', gl, 'expected', sub + man, 'difference', gl - sub - man, 'status', case when gl = sub + man then 'ok' else 'error' end,
+    'detail', format('Unpaid bills less unused supplier credit notes and advances AED %s%s.', to_char(sub, 'FM999,999,999,990.00'),
+      case when man <> 0 then format(', plus manual journals AED %s', to_char(man, 'FM999,999,999,990.00')) else '' end));
+
+  -- 5. Cheques in hand = cheques received and not yet cleared or bounced
+  select coalesce(sum(l.debit - l.credit), 0) into gl from public.journal_lines l where l.account_id = private.acct('pdc');
+  select coalesce((select sum(amount) from public.payments where cheque_status = 'pending'), 0)
+       + coalesce((select sum(amount) from public.receipts where cheque_status = 'pending' and status = 'posted'), 0) into sub;
+  res := res || jsonb_build_object('key', 'cheques', 'title', 'Cheques in hand agree with cheques not cleared', 'link', '#/payments?cheque=pending',
+    'ledger', gl, 'expected', sub, 'difference', gl - sub, 'status', case when gl = sub then 'ok' else 'error' end,
+    'detail', 'Cheques received (payments and receipt vouchers) still waiting to clear.');
+
+  -- 6. VAT this quarter: the VAT accounts agree with the VAT return
+  v := public.vat_return(q, t);
+  sub := (v -> 'box1' ->> 'vat')::numeric + (v -> 'box3' ->> 'vat')::numeric + (v -> 'box6' ->> 'vat')::numeric;
+  gl := (v -> 'gl' ->> 'vat_output')::numeric;
+  dr := (v -> 'box9' ->> 'vat')::numeric + (v -> 'box10' ->> 'vat')::numeric;
+  cr := (v -> 'gl' ->> 'vat_input')::numeric;
+  res := res || jsonb_build_object('key', 'vat', 'title', 'VAT accounts agree with this quarter''s VAT return', 'link', '#/finance/vat',
+    'ledger', gl - cr, 'expected', sub - dr, 'difference', (gl - cr) - (sub - dr),
+    'status', case when gl = sub and cr = dr then 'ok' else 'warning' end,
+    'detail', format('Output VAT AED %s in the ledger vs %s in the return; input VAT AED %s vs %s. A difference usually means a manual journal on a VAT account.',
+      to_char(gl, 'FM999,999,990.00'), to_char(sub, 'FM999,999,990.00'), to_char(cr, 'FM999,999,990.00'), to_char(dr, 'FM999,999,990.00')));
+
+  -- 7. Each bank account: reconciled to its latest imported statement
+  for b in select id, code, name from public.accounts where subtype = 'bank' and active order by code loop
+    rec := public.bank_reconciliation(b.id, t);
+    if rec ->> 'statement_balance' is null then
+      res := res || jsonb_build_object('key', 'bank_' || b.id, 'title', format('Bank %s · %s reconciled', b.code, b.name), 'link', '#/finance/reconcile?account=' || b.id,
+        'ledger', (rec ->> 'book_balance')::numeric, 'expected', null, 'difference', null, 'status', 'warning',
+        'detail', 'No bank statement imported with a balance: import one under Bank reconciliation.');
+    else
+      sub := (rec ->> 'statement_balance')::numeric - (rec ->> 'expected_statement_balance')::numeric;
+      res := res || jsonb_build_object('key', 'bank_' || b.id, 'title', format('Bank %s · %s reconciled', b.code, b.name), 'link', '#/finance/reconcile?account=' || b.id,
+        'ledger', (rec ->> 'book_balance')::numeric, 'expected', (rec ->> 'statement_balance')::numeric, 'difference', sub,
+        'status', case when sub <> 0 then 'error' when json_array_length(rec -> 'statement_lines') > 0 then 'warning' else 'ok' end,
+        'detail', format('Statement balance at %s; %s bank line(s) not matched yet, %s ledger item(s) not on the statement.',
+          to_char((rec ->> 'statement_date')::date, 'DD Mon YYYY'), json_array_length(rec -> 'statement_lines'), json_array_length(rec -> 'ledger_lines')));
+    end if;
+  end loop;
+
+  -- 8. Cash boxes never below zero
+  for b in select a.id, a.code, a.name, coalesce((select sum(l.debit - l.credit) from public.journal_lines l where l.account_id = a.id), 0) as bal
+           from public.accounts a where a.subtype = 'cash' and a.active order by a.code loop
+    res := res || jsonb_build_object('key', 'cash_' || b.id, 'title', format('Cash %s · %s not below zero', b.code, b.name), 'link', '#/finance/ledger/' || b.id,
+      'ledger', b.bal, 'expected', null, 'difference', null, 'status', case when b.bal < 0 then 'error' else 'ok' end,
+      'detail', case when b.bal < 0 then 'More was spent than the box held: a top-up or receipt is missing.' else 'Balance is zero or more.' end);
+  end loop;
+
+  -- 9. Drafts waiting (not in the books yet)
+  select count(*) into man from (
+    select id from public.invoices where kind = 'tax' and status = 'draft' and issue_date < t - 7
+    union all select id from public.bills where status = 'draft' and bill_date < t - 7
+    union all select id from public.credit_notes where status = 'draft' and issue_date < t - 7) x;
+  res := res || jsonb_build_object('key', 'drafts', 'title', 'No old drafts waiting', 'link', '#/finance/bills?status=draft',
+    'ledger', man, 'expected', 0, 'difference', null, 'status', case when man = 0 then 'ok' else 'warning' end,
+    'detail', format('%s draft tax invoice(s), bill(s) or credit note(s) more than a week old are not in the books yet.', man));
+
+  return json_build_object('today', t, 'checks', res);
+end $$;
+
+-- ---------- month-end close ----------
+
+create or replace function private.close_template() returns table (pos int, day text, title text, check_key text)
+language sql immutable as $$
+  select * from (values
+    (1, 'T+1', 'Record all money received and paid this month (receipts, payments, bank and cash)', null),
+    (2, 'T+1', 'Post the recurring journals that are due', 'recurring_journals'),
+    (3, 'T+1', 'Post the accrual and prepayment months', 'schedules'),
+    (4, 'T+1', 'Create the recurring invoices that are due', 'recurring_invoices'),
+    (5, 'T+1', 'Publish the month''s payslips', 'payroll'),
+    (6, 'T+2', 'Import the bank statement and reconcile every bank account', 'bank'),
+    (7, 'T+2', 'Count the petty cash and agree it to the ERP', null),
+    (8, 'T+2', 'No drafts left: tax invoices, bills and credit notes dated this month', 'drafts'),
+    (9, 'T+2', 'Review overdue receivables and chase customers', null),
+    (10, 'T+3', 'Accrue costs received but not yet billed', null),
+    (11, 'T+3', 'Ledger checks pass (receivables, payables, advances, cheques, VAT, bank)', 'ledger'),
+    (12, 'T+3', 'Trial balance balances', 'trial_balance'),
+    (13, 'T+4', 'Compare results with budget and last month; explain big variances', null),
+    (14, 'T+4', 'Record the VAT return (quarter-end months)', 'vat'),
+    (15, 'T+4', 'Review the profit and loss, balance sheet and cash flow', null),
+    (16, 'T+5', 'Lock the books for the month', 'locked')) as x(pos, day, title, check_key)
+$$;
+
+-- An automatic check for a close task: {status: ok | todo | not_needed, detail}.
+create or replace function private.close_check(p_key text, p_end date) returns jsonb
+language plpgsql stable security definer set search_path = '' as $$
+declare
+  n   bigint;
+  m   bigint;
+  lc  json;
+  bad int;
+begin
+  case p_key
+  when 'recurring_journals' then
+    select count(*) into n from public.recurring_journals where active and next_date <= p_end;
+    return jsonb_build_object('status', case when n = 0 then 'ok' else 'todo' end, 'detail', case when n = 0 then 'None due' else n || ' due' end);
+  when 'schedules' then
+    select count(*) into n from public.schedules s cross join lateral private.schedule_plan(s) pl
+    where s.active and pl.post_on <= p_end and not exists (select 1 from public.schedule_postings p where p.schedule_id = s.id and p.period = pl.period);
+    return jsonb_build_object('status', case when n = 0 then 'ok' else 'todo' end, 'detail', case when n = 0 then 'All months posted' else n || ' month(s) to post' end);
+  when 'recurring_invoices' then
+    select count(*) into n from public.recurring_invoices where active and next_date <= p_end;
+    return jsonb_build_object('status', case when n = 0 then 'ok' else 'todo' end, 'detail', case when n = 0 then 'None due' else n || ' due' end);
+  when 'payroll' then
+    select count(*) into n from public.employees e join public.profiles p on p.id = e.profile_id where p.active and e.status = 'active';
+    if n = 0 then
+      return jsonb_build_object('status', 'not_needed', 'detail', 'No employee records');
+    end if;
+    select count(*) into m from public.payslips where period = date_trunc('month', p_end)::date and status = 'published';
+    return jsonb_build_object('status', case when m >= n then 'ok' else 'todo' end, 'detail', format('%s of %s published', m, n));
+  when 'bank' then
+    select count(*) into n from public.bank_statement_lines where journal_line_id is null and txn_date <= p_end;
+    select count(*) into m from public.bank_statement_lines where txn_date <= p_end and txn_date > p_end - 31;
+    if m = 0 then
+      return jsonb_build_object('status', 'todo', 'detail', 'No statement imported for the month');
+    end if;
+    return jsonb_build_object('status', case when n = 0 then 'ok' else 'todo' end, 'detail', case when n = 0 then 'All bank lines matched' else n || ' bank line(s) not matched' end);
+  when 'drafts' then
+    select count(*) into n from (
+      select id from public.invoices where kind = 'tax' and status = 'draft' and issue_date <= p_end
+      union all select id from public.bills where status = 'draft' and bill_date <= p_end
+      union all select id from public.credit_notes where status = 'draft' and issue_date <= p_end) x;
+    return jsonb_build_object('status', case when n = 0 then 'ok' else 'todo' end, 'detail', case when n = 0 then 'No drafts' else n || ' draft(s)' end);
+  when 'ledger' then
+    lc := public.ledger_checks();
+    select count(*) into bad from json_array_elements(lc -> 'checks') c where c ->> 'status' = 'error';
+    return jsonb_build_object('status', case when bad = 0 then 'ok' else 'todo' end, 'detail', case when bad = 0 then 'All pass' else bad || ' check(s) failing' end);
+  when 'trial_balance' then
+    select count(*) into n from (select journal_id from public.journal_lines group by journal_id having sum(debit) <> sum(credit)) x;
+    return jsonb_build_object('status', case when n = 0 then 'ok' else 'todo' end, 'detail', case when n = 0 then 'Balanced' else n || ' unbalanced entries' end);
+  when 'vat' then
+    if extract(month from p_end)::int % 3 <> 0 then
+      return jsonb_build_object('status', 'not_needed', 'detail', 'Not a quarter-end month');
+    end if;
+    select count(*) into n from public.journals where kind = 'vat_settlement' and reversed_by_id is null
+      and reference = format('VAT %s to %s', date_trunc('quarter', p_end)::date, p_end);
+    return jsonb_build_object('status', case when n > 0 then 'ok' else 'todo' end, 'detail', case when n > 0 then 'Recorded' else 'Not recorded yet' end);
+  when 'locked' then
+    return jsonb_build_object('status', case when (select books_locked_until from public.company_settings) >= p_end then 'ok' else 'todo' end,
+      'detail', coalesce('Locked to ' || to_char((select books_locked_until from public.company_settings), 'DD Mon YYYY'), 'Not locked'));
+  else
+    return null;
+  end case;
+end $$;
+
+-- Open (or create) the close for a month, with its checklist and the automatic checks.
+create or replace function public.open_close(p_period date) returns json
+language plpgsql security definer set search_path = '' as $$
+declare
+  me  public.profiles := private.current_manager();
+  per date := date_trunc('month', coalesce(p_period, private.today() - interval '1 month'))::date;
+  e   date;
+  cp  public.close_periods;
+begin
+  e := (per + interval '1 month')::date - 1;
+  if per > private.today() then
+    raise exception 'That month hasn''t started yet' using errcode = '22023';
+  end if;
+  select * into cp from public.close_periods where period = per;
+  if cp.id is null then
+    insert into public.close_periods (period, started_by) values (per, me.id) returning * into cp;
+    insert into public.close_tasks (period_id, position, day, title, check_key)
+    select cp.id, t.pos, t.day, t.title, t.check_key from private.close_template() t;
+  end if;
+  return json_build_object('today', private.today(), 'period_end', e,
+    'period', to_jsonb(cp) || jsonb_build_object('closed_by_name', (select name from public.profiles where id = cp.closed_by)),
+    'books_locked_until', (select books_locked_until from public.company_settings),
+    'tasks', (select json_agg(to_jsonb(t) || jsonb_build_object('owner_name', o.name, 'completed_by_name', c.name,
+                'check', case when t.check_key is not null then private.close_check(t.check_key, e) end) order by t.position)
+              from public.close_tasks t left join public.profiles o on o.id = t.owner_id left join public.profiles c on c.id = t.completed_by
+              where t.period_id = cp.id),
+    'history', (select coalesce(json_agg(json_build_object('period', p.period, 'status', p.status, 'closed_at', p.closed_at,
+                  'done', (select count(*) from public.close_tasks x where x.period_id = p.id and x.status in ('complete', 'not_needed')),
+                  'total', (select count(*) from public.close_tasks x where x.period_id = p.id)) order by p.period desc), '[]')
+                from (select * from public.close_periods order by period desc limit 12) p));
+end $$;
+
+create or replace function public.update_close_task(p_id bigint, p_data jsonb) returns void
+language plpgsql security definer set search_path = '' as $$
+declare
+  me public.profiles := private.current_manager();
+  d  jsonb := private.clean(p_data, '{
+    "status":   {"type": "enum", "required": true, "values": ["not_started", "in_progress", "blocked", "complete", "not_needed"]},
+    "owner_id": {"type": "uuid"},
+    "blocker":  {"type": "text", "max": 500},
+    "notes":    {"type": "text", "max": 1000}
+  }');
+  t  public.close_tasks;
+begin
+  select * into t from public.close_tasks where id = p_id for update;
+  if t.id is null then
+    raise exception 'Task not found' using errcode = 'P0002';
+  end if;
+  if (select status from public.close_periods where id = t.period_id) = 'closed' then
+    raise exception 'This month is closed. Reopen it to change the checklist.' using errcode = '22023';
+  end if;
+  if d ->> 'status' = 'blocked' and d ->> 'blocker' is null then
+    raise exception 'Please fix the highlighted fields' using errcode = '22023', detail = '{"blocker": "Say what is blocking it"}';
+  end if;
+  if d ->> 'owner_id' is not null and not exists (select 1 from public.profiles where id = (d ->> 'owner_id')::uuid and active) then
+    raise exception 'Please fix the highlighted fields' using errcode = '22023', detail = '{"owner_id": "Pick someone from the list"}';
+  end if;
+  update public.close_tasks set status = d ->> 'status', owner_id = (d ->> 'owner_id')::uuid,
+    blocker = case when d ->> 'status' = 'blocked' then d ->> 'blocker' end, notes = d ->> 'notes',
+    completed_by = case when d ->> 'status' in ('complete', 'not_needed') then coalesce(completed_by, me.id) end,
+    completed_at = case when d ->> 'status' in ('complete', 'not_needed') then coalesce(completed_at, now()) end
+  where id = p_id;
+end $$;
+
+-- Finish the month: every task done (or not needed); locks the books to the month end. Administrators only.
+-- p_reopen true reopens a closed month (the books stay locked until an administrator changes the lock date).
+create or replace function public.finish_close(p_period date, p_reopen boolean default false) returns void
+language plpgsql security definer set search_path = '' as $$
+declare
+  me   public.profiles := private.current_admin();
+  cp   public.close_periods;
+  e    date;
+  left_open int;
+begin
+  select * into cp from public.close_periods where period = date_trunc('month', p_period)::date for update;
+  if cp.id is null then
+    raise exception 'Close not found' using errcode = 'P0002';
+  end if;
+  if p_reopen then
+    update public.close_periods set status = 'open', closed_by = null, closed_at = null where id = cp.id;
+    return;
+  end if;
+  e := (cp.period + interval '1 month')::date - 1;
+  select count(*) into left_open from public.close_tasks
+  where period_id = cp.id and status not in ('complete', 'not_needed') and check_key is distinct from 'locked';
+  if left_open > 0 then
+    raise exception '% task(s) are not complete yet', left_open using errcode = '22023';
+  end if;
+  if coalesce((select books_locked_until from public.company_settings), '1900-01-01') < e then
+    perform public.set_books_locked_until(e);
+  end if;
+  update public.close_tasks set status = 'complete', completed_by = coalesce(completed_by, me.id), completed_at = coalesce(completed_at, now())
+  where period_id = cp.id and check_key = 'locked';
+  update public.close_periods set status = 'closed', closed_by = me.id, closed_at = now() where id = cp.id;
+end $$;
+
+-- ---------- budgets and variance ----------
+
+create or replace function public.get_budget(p_year int) returns json
+language plpgsql stable security definer set search_path = '' as $$
+declare
+  me public.profiles := private.current_manager();
+  y  int := coalesce(p_year, extract(year from private.today())::int);
+begin
+  return json_build_object('year', y, 'rows', coalesce((select json_agg(x order by x.code) from (
+    select a.id, a.code, a.name, a.type, a.subtype,
+           (select json_agg(coalesce((select b.amount from public.budgets b where b.account_id = a.id and b.year = y and b.month = m), 0) order by m)
+            from generate_series(1, 12) m) as months,
+           (select json_agg(coalesce((select sum(private.normal_balance(a.type, l.debit, l.credit))
+                                      from public.journal_lines l join public.journals j on j.id = l.journal_id
+                                      where l.account_id = a.id and j.entry_date >= make_date(y - 1, m, 1)
+                                        and j.entry_date < (make_date(y - 1, m, 1) + interval '1 month')::date), 0) order by m)
+            from generate_series(1, 12) m) as last_year
+    from public.accounts a
+    where a.type in ('income', 'expense') and (a.active or exists (select 1 from public.budgets b where b.account_id = a.id and b.year = y))) x), '[]'));
+end $$;
+
+-- p_rows: [{account_id, months: [12 amounts]}]; replaces those accounts' budget for the year.
+create or replace function public.save_budget(p_year int, p_rows jsonb) returns void
+language plpgsql security definer set search_path = '' as $$
+declare
+  me public.profiles := private.current_manager();
+  r  jsonb;
+  m  int;
+  v  numeric;
+begin
+  if p_year is null or p_year not between 2000 and 2100 then
+    raise exception 'Pick the year' using errcode = '22023';
+  end if;
+  for r in select value from jsonb_array_elements(coalesce(p_rows, '[]')) loop
+    if not exists (select 1 from public.accounts where id = (r ->> 'account_id')::bigint and type in ('income', 'expense')) then
+      raise exception 'Budgets are for income and expense accounts' using errcode = '22023';
+    end if;
+    if jsonb_array_length(r -> 'months') <> 12 then
+      raise exception 'Twelve months are needed for each account' using errcode = '22023';
+    end if;
+    for m in 1..12 loop
+      begin
+        v := coalesce(nullif(btrim(r -> 'months' ->> (m - 1)), '')::numeric, 0);
+      exception when others then
+        raise exception 'Amounts must be numbers' using errcode = '22023';
+      end;
+      if v < 0 or scale(v) > 2 or v >= 1000000000000 then
+        raise exception 'Amounts must be 0 or more, with at most 2 decimals' using errcode = '22023';
+      end if;
+      insert into public.budgets (year, account_id, month, amount) values (p_year, (r ->> 'account_id')::bigint, m, v)
+      on conflict (company_id, year, account_id, month) do update set amount = excluded.amount;
+    end loop;
+  end loop;
+  delete from public.budgets where year = p_year and amount = 0;
+end $$;
+
+-- Budget vs actual (and last year) per income and expense account for whole months from p_from to p_to.
+create or replace function public.budget_vs_actual(p_from date, p_to date) returns json
+language plpgsql stable security definer set search_path = '' as $$
+declare
+  me public.profiles := private.current_manager();
+  f  date := date_trunc('month', coalesce(p_from, private.fy_start(private.today())))::date;
+  t  date := coalesce(p_to, private.today());
+begin
+  if t < f then
+    raise exception 'The end date is before the start date' using errcode = '22023';
+  end if;
+  return json_build_object('from', f, 'to', t,
+    'threshold_pct', (select variance_pct from public.company_settings), 'threshold_amount', (select variance_amount from public.company_settings),
+    'has_budget', exists (select 1 from public.budgets where make_date(year, month, 1) between f and t),
+    'rows', coalesce((select json_agg(x order by x.code) from (
+      select a.id, a.code, a.name, a.type, a.subtype,
+             coalesce((select sum(private.normal_balance(a.type, l.debit, l.credit)) from public.journal_lines l join public.journals j on j.id = l.journal_id
+                       where l.account_id = a.id and j.entry_date between f and t), 0) as actual,
+             coalesce((select sum(b.amount) from public.budgets b where b.account_id = a.id and make_date(b.year, b.month, 1) between f and t), 0) as budget,
+             coalesce((select sum(private.normal_balance(a.type, l.debit, l.credit)) from public.journal_lines l join public.journals j on j.id = l.journal_id
+                       where l.account_id = a.id and j.entry_date between (f - interval '1 year')::date and (t - interval '1 year')::date), 0) as last_year
+      from public.accounts a where a.type in ('income', 'expense')) x
+      where x.actual <> 0 or x.budget <> 0 or x.last_year <> 0), '[]'));
+end $$;
+
+-- ---------- audit trail ----------
+
+create or replace function public.list_audit(p_entity text default null, p_user uuid default null, p_from date default null, p_to date default null,
+                                             p_q text default null, p_page int default 1) returns json
+language plpgsql stable security definer set search_path = '' as $$
+declare
+  me        public.profiles := private.current_manager();
+  page_size constant int := 50;
+  pg        int := greatest(coalesce(p_page, 1), 1);
+  pat       text;
+  total     bigint;
+  v_rows    json;
+begin
+  if nullif(btrim(p_q), '') is not null then
+    pat := '%' || replace(replace(replace(btrim(p_q), '\', '\\'), '%', '\%'), '_', '\_') || '%';
+  end if;
+  with f as (
+    select a.* from public.audit_log a
+    where (coalesce(p_entity, '') = '' or a.entity = p_entity) and (p_user is null or a.user_id = p_user)
+      and (p_from is null or (a.at at time zone 'Asia/Dubai')::date >= p_from) and (p_to is null or (a.at at time zone 'Asia/Dubai')::date <= p_to)
+      and (pat is null or a.reference ilike pat or a.changes ilike pat))
+  select (select count(*) from f), coalesce((select json_agg(x order by x.at desc, x.id desc) from (
+    select f.*, u.name as user_name from f left join public.profiles u on u.id = f.user_id
+    order by f.at desc, f.id desc limit page_size offset (pg - 1) * page_size) x), '[]')
+  into total, v_rows;
+  return json_build_object('rows', v_rows, 'total', total, 'page', pg, 'pageSize', page_size,
+    'entities', coalesce((select json_agg(distinct entity order by entity) from public.audit_log), '[]'));
+end $$;
+
+-- ---------- journal approval ----------
+
+-- Post a manual journal, or (when the company requires approval) send it to a second person.
+-- Returns {journal_id} or {draft_id}.
+create or replace function public.submit_manual_journal(p_data jsonb) returns json
+language plpgsql security definer set search_path = '' as $$
+declare
+  me   public.profiles := private.current_manager();
+  chk  jsonb;
+  d    jsonb;
+  v_id bigint;
+begin
+  if not coalesce((select journal_approval from public.company_settings), false) then
+    return json_build_object('journal_id', public.post_manual_journal(p_data));
+  end if;
+  d := private.clean(p_data, '{
+    "entry_date": {"type": "date", "required": true},
+    "kind":       {"type": "enum", "values": ["journal", "adjustment", "accrual", "prepayment", "opening"], "default": "journal"},
+    "memo":       {"type": "text", "required": true, "max": 500},
+    "reference":  {"type": "text", "max": 100},
+    "reverse_on": {"type": "date"},
+    "department_id": {"type": "int"}
+  }');
+  chk := private.check_journal_lines(p_data -> 'lines');
+  if chk ? 'error' then
+    raise exception 'Please fix the highlighted fields' using errcode = '22023', detail = jsonb_build_object('lines', chk ->> 'error')::text;
+  end if;
+  insert into public.journal_drafts (data, memo, entry_date, total, submitted_by)
+  values (d || jsonb_build_object('lines', p_data -> 'lines'), d ->> 'memo', (d ->> 'entry_date')::date, (chk ->> 'total')::numeric, me.id)
+  returning id into v_id;
+  return json_build_object('draft_id', v_id);
+end $$;
+
+create or replace function public.list_journal_drafts(p_status text default 'pending') returns json
+language plpgsql stable security definer set search_path = '' as $$
+declare
+  me public.profiles := private.current_manager();
+begin
+  return coalesce((select json_agg(x order by x.submitted_at desc) from (
+    select d.id, d.memo, d.entry_date, d.total, d.status, d.submitted_at, d.decided_at, d.decision_note, d.journal_id, d.data,
+           d.submitted_by, s.name as submitted_by_name, k.name as decided_by_name, (select number from public.journals where id = d.journal_id) as journal_number,
+           (select json_agg(jsonb_build_object('code', a.code, 'account', a.name, 'debit', l ->> 'debit', 'credit', l ->> 'credit', 'description', l ->> 'description') order by n)
+            from jsonb_array_elements(d.data -> 'lines') with ordinality as z(l, n) join public.accounts a on a.id = nullif(l ->> 'account_id', '')::bigint
+            where coalesce(nullif(l ->> 'debit', '')::numeric, 0) <> 0 or coalesce(nullif(l ->> 'credit', '')::numeric, 0) <> 0) as lines
+    from public.journal_drafts d left join public.profiles s on s.id = d.submitted_by left join public.profiles k on k.id = d.decided_by
+    where coalesce(p_status, '') = '' or d.status = p_status
+    order by d.submitted_at desc limit 100) x), '[]');
+end $$;
+
+-- Approve (posts it) or reject a journal waiting for approval. Not by the person who submitted it.
+create or replace function public.decide_journal_draft(p_id bigint, p_approve boolean, p_note text default null) returns bigint
+language plpgsql security definer set search_path = '' as $$
+declare
+  me  public.profiles := private.current_manager();
+  dr  public.journal_drafts;
+  jid bigint;
+begin
+  select * into dr from public.journal_drafts where id = p_id for update;
+  if dr.id is null then
+    raise exception 'Journal not found' using errcode = 'P0002';
+  end if;
+  if dr.status <> 'pending' then
+    raise exception 'This journal has already been %', dr.status using errcode = '22023';
+  end if;
+  if dr.submitted_by = me.id then
+    raise exception 'Someone else has to approve a journal you prepared' using errcode = '42501';
+  end if;
+  if not p_approve then
+    if nullif(btrim(p_note), '') is null then
+      raise exception 'Please fix the highlighted fields' using errcode = '22023', detail = '{"note": "Say why it is rejected"}';
+    end if;
+    update public.journal_drafts set status = 'rejected', decided_by = me.id, decided_at = now(), decision_note = left(btrim(p_note), 1000) where id = p_id;
+    return null;
+  end if;
+  perform set_config('erp.approving_journal', '1', true);
+  jid := public.post_manual_journal(dr.data);
+  perform set_config('erp.approving_journal', '', true);
+  update public.journals set created_by = dr.submitted_by, approved_by = me.id where id = jid or reverses_id = jid;
+  update public.journal_drafts set status = 'approved', decided_by = me.id, decided_at = now(), decision_note = nullif(btrim(p_note), ''), journal_id = jid
+  where id = p_id;
+  return jid;
+end $$;
+
+create or replace function public.withdraw_journal_draft(p_id bigint) returns void
+language plpgsql security definer set search_path = '' as $$
+declare
+  me public.profiles := private.current_manager();
+begin
+  delete from public.journal_drafts where id = p_id and status = 'pending' and (submitted_by = me.id or me.role = 'admin');
+  if not found then
+    raise exception 'Only a waiting journal you prepared can be withdrawn' using errcode = '22023';
+  end if;
 end $$;
 
 -- Revenue account for the standard types of work (where not chosen yet).
@@ -8599,7 +9258,19 @@ begin
     'public.platform_update_company(bigint, jsonb)',
     'public.update_my_mobile(text)',
     'public.export_company_data()',
-    'public.platform_export_all()'
+    'public.platform_export_all()',
+    'public.ledger_checks()',
+    'public.open_close(date)',
+    'public.update_close_task(bigint, jsonb)',
+    'public.finish_close(date, boolean)',
+    'public.get_budget(int)',
+    'public.save_budget(int, jsonb)',
+    'public.budget_vs_actual(date, date)',
+    'public.list_audit(text, uuid, date, date, text, int)',
+    'public.submit_manual_journal(jsonb)',
+    'public.list_journal_drafts(text)',
+    'public.decide_journal_draft(bigint, boolean, text)',
+    'public.withdraw_journal_draft(bigint)'
   ] loop
     execute format('revoke all on function %s from public, anon', fn);
     execute format('grant execute on function %s to authenticated', fn);
@@ -8627,7 +9298,7 @@ declare
     'private.handle_user_email_change()', 'private.seed_company(bigint, jsonb)', 'private.standard_accounts()',
     'public.create_company(jsonb)', 'public.invite_user(text, text, text)', 'private.is_platform_admin()',
     'public.platform_companies()', 'public.platform_update_company(bigint, jsonb)', 'public.update_my_mobile(text)', 'public.me()',
-    'public.platform_export_all()'];
+    'public.platform_export_all()', 'private.audit()'];
 begin
   for f in select format('%s.%s(%s)', n.nspname, p.proname, oidvectortypes(p.proargtypes)) as sig, p.oid
            from pg_proc p join pg_namespace n on n.oid = p.pronamespace
