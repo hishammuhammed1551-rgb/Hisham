@@ -1837,6 +1837,11 @@ async function viewCompanySettings() {
   return layout('settings',
     pageHead('Company settings', 'Printed on every new invoice. Invoices already created keep the details they were made with.'),
     h('section', { class: 'card' }, form),
+    h('section', { class: 'card' }, h('h2', {}, 'Backup'),
+      h('p', { class: 'muted' }, 'Download a copy of all your company\'s data: customers and CRM, tasks, invoices and payments, finance, HR and settings. ',
+        'Excel has one sheet per table to read and check; JSON is the complete copy to keep for restoring. ',
+        'Keep backups somewhere private: they contain personal and financial information.'),
+      h('div', { class: 'btn-row' }, backupButtons('export_company_data', state.user.company ? state.user.company.name : 'Company'))),
     hrSettingsCard(await rpc('get_hr_settings')));
 }
 
@@ -5154,37 +5159,101 @@ function zipFiles(files) {
 const xmlEsc = s => String(s ?? '').replace(/[<>&"]/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' })[c]).replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '');
 
 /** Report rows to an Excel workbook: title, subtitle, a bold header, numbers as real numbers in numCols, {text} cells bold. */
-function buildXlsx(title, subtitle, header, rows, numCols = []) {
-  const col = i => { let s = ''; i += 1; while (i) { const m = (i - 1) % 26; s = String.fromCharCode(65 + m) + s; i = Math.floor((i - 1) / 26); } return s; };
-  const cell = (r, c, v, bold) => {
-    const ref = `${col(c)}${r}`;
-    const raw = v && typeof v === 'object' ? v.text : v;
-    const isBold = bold || (v && typeof v === 'object');
-    const num = numCols.includes(c) && raw !== '' && raw != null ? Number(String(raw).replace(/,/g, '').replace(/^\((.*)\)$/, '-$1').replace(/ Cr$/, '')) * (/ Cr$/.test(String(raw)) ? -1 : 1) : NaN;
-    if (Number.isFinite(num)) return `<c r="${ref}" s="${isBold ? 3 : 2}"><v>${num}</v></c>`;
-    if (raw === '' || raw == null) return '';
-    return `<c r="${ref}" t="inlineStr"${isBold ? ' s="1"' : ''}><is><t xml:space="preserve">${xmlEsc(raw)}</t></is></c>`;
+const xlsxCol = i => { let s = ''; i += 1; while (i) { const m = (i - 1) % 26; s = String.fromCharCode(65 + m) + s; i = Math.floor((i - 1) / 26); } return s; };
+
+/**
+ * An Excel workbook from sheets: [{name, title, subtitle, header, rows, numCols}] (a report: title rows, bold header,
+ * amounts in numCols as numbers, {text} cells bold) or [{name, header, rows, raw: true}] (data: header then values as
+ * they are; numbers stay numbers, objects become JSON).
+ */
+function buildWorkbook(sheets) {
+  const sheetXml = sh => {
+    const numCols = sh.numCols || [];
+    const cell = (r, c, v, bold) => {
+      const ref = `${xlsxCol(c)}${r}`;
+      if (sh.raw && !bold) {
+        if (v === null || v === undefined || v === '') return '';
+        if (typeof v === 'number' && Number.isFinite(v)) return `<c r="${ref}"><v>${v}</v></c>`;
+        const text = typeof v === 'object' ? JSON.stringify(v) : typeof v === 'boolean' ? (v ? 'TRUE' : 'FALSE') : String(v);
+        return `<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${xmlEsc(text.slice(0, 32000))}</t></is></c>`;
+      }
+      const raw = v && typeof v === 'object' ? v.text : v;
+      const isBold = bold || (v && typeof v === 'object');
+      const num = numCols.includes(c) && raw !== '' && raw != null ? Number(String(raw).replace(/,/g, '').replace(/^\((.*)\)$/, '-$1').replace(/ Cr$/, '')) * (/ Cr$/.test(String(raw)) ? -1 : 1) : NaN;
+      if (Number.isFinite(num)) return `<c r="${ref}" s="${isBold ? 3 : 2}"><v>${num}</v></c>`;
+      if (raw === '' || raw == null) return '';
+      return `<c r="${ref}" t="inlineStr"${isBold ? ' s="1"' : ''}><is><t xml:space="preserve">${xmlEsc(raw)}</t></is></c>`;
+    };
+    const lines = sh.raw ? [sh.header, ...sh.rows] : [[sh.title], [sh.subtitle], [], sh.header, ...sh.rows];
+    const headerRow = sh.raw ? 0 : 3;
+    const text = v => String(v && typeof v === 'object' && !Array.isArray(v) && 'text' in v ? v.text : (typeof v === 'object' && v !== null ? JSON.stringify(v) : v ?? ''));
+    const rowsXml = lines.map((r, i) => `<row r="${i + 1}">${r.map((v, c) => cell(i + 1, c, v, i === headerRow || (!sh.raw && i === 0))).join('')}</row>`).join('');
+    const widths = sh.header.map((h0, c) => Math.min(60, Math.max(10, String(h0).length + 2, ...sh.rows.slice(0, 500).map(r => text(r[c]).length + 2))));
+    return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">${widths.length ? `<cols>${widths.map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`).join('')}</cols>` : ''}<sheetData>${rowsXml}</sheetData></worksheet>`;
   };
-  const lines = [[title], [subtitle], [], header, ...rows];
-  const sheetRows = lines.map((r, i) => `<row r="${i + 1}">${r.map((v, c) => cell(i + 1, c, v, i === 0 || i === 3)).join('')}</row>`).join('');
-  const widths = header.map((h0, c) => Math.min(60, Math.max(10, String(h0).length + 2, ...rows.map(r => String(r[c] && typeof r[c] === 'object' ? r[c].text : r[c] ?? '').length + 2))));
-  const sheet = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cols>${widths.map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`).join('')}</cols><sheetData>${sheetRows}</sheetData></worksheet>`;
+  const used = new Set();
+  const names = sheets.map(sh => {
+    let n = String(sh.name || 'Sheet').replace(/[\\/?*[\]:]/g, ' ').slice(0, 31) || 'Sheet';
+    for (let k = 2; used.has(n.toLowerCase()); k++) n = `${n.slice(0, 28)} ${k}`;
+    used.add(n.toLowerCase());
+    return n;
+  });
   return zipFiles([
-    { name: '[Content_Types].xml', text: '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>' },
+    { name: '[Content_Types].xml', text: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>${sheets.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join('')}<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>` },
     { name: '_rels/.rels', text: '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>' },
-    { name: 'xl/workbook.xml', text: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="${xmlEsc(title.replace(/[\\/?*[\]:]/g, ' ').slice(0, 31))}" sheetId="1" r:id="rId1"/></sheets></workbook>` },
-    { name: 'xl/_rels/workbook.xml.rels', text: '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>' },
-    { name: 'xl/styles.xml', text: '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="#,##0.00;-#,##0.00"/></numFmts><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf/></cellStyleXfs><cellXfs count="4"><xf/><xf fontId="1" applyFont="1"/><xf numFmtId="164" applyNumberFormat="1"/><xf numFmtId="164" fontId="1" applyNumberFormat="1" applyFont="1"/></cellXfs></styleSheet>' },
-    { name: 'xl/worksheets/sheet1.xml', text: sheet },
+    { name: 'xl/workbook.xml', text: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>${names.map((n, i) => `<sheet name="${xmlEsc(n)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join('')}</sheets></workbook>` },
+    { name: 'xl/_rels/workbook.xml.rels', text: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${sheets.map((_, i) => `<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join('')}<Relationship Id="rId${sheets.length + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>` },
+    { name: 'xl/styles.xml', text: '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="#,##0.00;-#,##0.00"/></numFmts><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf/></cellStyleXfs><cellXfs count="4"><xf/><xf fontId="1" applyFont="1"/><xf numFmtId="164" applyNumberFormat="1"/><xf numFmtId="164" fontId="1" applyNumberFormat="1" applyFont="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>' },
+    ...sheets.map((sh, i) => ({ name: `xl/worksheets/sheet${i + 1}.xml`, text: sheetXml(sh) })),
   ]);
+}
+
+/** Report rows to a one-sheet Excel workbook: title, subtitle, a bold header, numbers in numCols as real numbers, {text} cells bold. */
+function buildXlsx(title, subtitle, header, rows, numCols = []) {
+  return buildWorkbook([{ name: title, title, subtitle, header, rows, numCols }]);
+}
+
+function saveBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = h('a', { href: url, download: filename });
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/** A backup (from export_company_data or platform_export_all) as a workbook: an About sheet, then one sheet per table. */
+function backupWorkbook(data) {
+  const tables = Object.entries(data.tables);
+  const about = { name: 'About', raw: true, header: ['Backup of', data.scope === 'company' ? data.company.name : 'All companies'],
+    rows: [['Taken at', new Date(data.exported_at).toLocaleString('en-GB')], ['Taken by', data.exported_by], ['Format', `${data.format} version ${data.version}`],
+      [], ['Table', 'Rows'], ...tables.map(([t, r]) => [t, r.length])] };
+  return buildWorkbook([about, ...tables.map(([t, rows]) => {
+    const cols = [...new Set(rows.flatMap(r => Object.keys(r)))];
+    return { name: t, raw: true, header: cols.length ? cols : ['(no rows)'], rows: rows.map(r => cols.map(c => r[c])) };
+  })]);
+}
+
+async function downloadBackup(fn, label, kind) {
+  try {
+    toast('Preparing the backup…');
+    const data = await rpc(fn);
+    const name = `${label.replace(/[^A-Za-z0-9]+/g, '-').replace(/^-|-$/g, '')}-backup-${localToday()}`;
+    if (kind === 'json') saveBlob(new Blob([JSON.stringify(data, null, 1)], { type: 'application/json' }), `${name}.json`);
+    else saveBlob(backupWorkbook(data), `${name}.xlsx`);
+    const rows = Object.values(data.tables).reduce((t, r) => t + r.length, 0);
+    toast(`Backup downloaded: ${rows.toLocaleString('en-US')} records. Keep it somewhere private.`);
+  } catch (err) { toast('Could not make the backup: ' + err.message, true); }
+}
+
+function backupButtons(fn, label) {
+  return [
+    h('button', { class: 'btn btn-secondary', type: 'button', onclick: () => downloadBackup(fn, label, 'xlsx') }, icon('download'), 'Backup (Excel)'),
+    h('button', { class: 'btn btn-secondary', type: 'button', onclick: () => downloadBackup(fn, label, 'json') }, icon('download'), 'Backup (JSON)'),
+  ];
 }
 
 function downloadXlsx(filename, title, subtitle, header, rows, numCols) {
   try {
-    const url = URL.createObjectURL(buildXlsx(title, subtitle, header, rows, numCols));
-    const a = h('a', { href: url, download: filename });
-    document.body.append(a); a.click(); a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    saveBlob(buildXlsx(title, subtitle, header, rows, numCols), filename);
   } catch (err) { toast('Could not create the Excel file: ' + err.message, true); }
 }
 
@@ -6434,7 +6503,9 @@ async function viewPlatform() {
   return layout('platform',
     pageHead('Companies', `${rows.length} companies · ${trials} on trial · ${ended} trial ended`,
       exportButtons('Companies', 'Companies using Lowcaps ERP', fmtDate(localToday()), header, exportRows, [8, 9, 10])),
-    h('p', { class: 'muted' }, 'Everyone who has set up a company. Only you (the platform owner) see this page; you never see inside their data.'),
+    h('p', { class: 'muted' }, 'Everyone who has set up a company. Only you (the platform owner) see this page. The ERP never shows you inside other companies\' data; the full backup below does contain it, so keep it private.'),
+    h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Back up all companies'), h('div', { class: 'btn-row' }, backupButtons('platform_export_all', 'All-companies'))),
+      h('p', { class: 'muted' }, 'Every company\'s data in one file. For a full copy of the database to restore from, also use pg_dump (see SUPABASE-SETUP.md).')),
     h('section', { class: 'card' }, h('div', { class: 'table-wrap' }, h('table', {},
       h('thead', {}, h('tr', {}, h('th', {}, 'Company'), h('th', {}, 'Owner'), h('th', {}, 'Status'), h('th', { class: 'num' }, 'Users'),
         h('th', { class: 'hide-sm' }, 'Last activity'), h('th', {}, ''))),

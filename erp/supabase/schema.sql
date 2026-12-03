@@ -8299,6 +8299,63 @@ begin
   update public.profiles set mobile = d ->> 'mobile' where id = private.uid();
 end $$;
 
+
+-- ---------- backups ----------
+
+-- The tables of company data, in an order that keeps parents before children.
+create or replace function private.company_tables() returns text[]
+language sql immutable as $$
+  select array['company_settings', 'accounts', 'departments', 'work_types', 'renewal_types', 'lost_reasons', 'customers', 'contacts',
+    'activities', 'opportunities', 'tasks', 'task_updates', 'quotations', 'quotation_lines', 'invoice_counters', 'invoices', 'invoice_lines',
+    'payments', 'credit_notes', 'credit_note_lines', 'receipts', 'receivable_allocations', 'recurring_invoices', 'renewals', 'renewal_events',
+    'suppliers', 'bills', 'bill_lines', 'supplier_payments', 'bill_allocations', 'journals', 'journal_lines', 'recurring_journals',
+    'schedules', 'schedule_postings', 'bank_imports', 'bank_statement_lines', 'petty_cash_expenses', 'employees', 'attendance',
+    'leave_requests', 'payslips', 'invitations']
+$$;
+
+-- Everything a company has, for its administrators to keep a copy (only their own company: the row rules see to that).
+create or replace function public.export_company_data() returns json
+language plpgsql stable security definer set search_path = '' as $$
+declare
+  me     public.profiles := private.current_admin();
+  t      text;
+  rows   jsonb;
+  tables jsonb := '{}';
+begin
+  foreach t in array private.company_tables() loop
+    execute format('select coalesce(jsonb_agg(to_jsonb(x) - ''company_id''), ''[]'') from public.%I x', t) into rows;
+    tables := tables || jsonb_build_object(t, rows);
+  end loop;
+  tables := jsonb_build_object('people', coalesce((select jsonb_agg(jsonb_build_object('id', id, 'name', name, 'email', email, 'mobile', mobile,
+              'role', role, 'active', active, 'created_at', created_at)) from public.profiles where company_id = me.company_id), '[]')) || tables;
+  return json_build_object('format', 'lowcaps-erp-backup', 'version', 1, 'scope', 'company', 'exported_at', now(),
+    'exported_by', me.email, 'company', (select to_jsonb(c) - 'notes' from public.companies c where c.id = me.company_id), 'tables', tables);
+end $$;
+
+-- Every company's data, for the platform owner.
+create or replace function public.platform_export_all() returns json
+language plpgsql stable security definer set search_path = '' as $$
+declare
+  t      text;
+  rows   jsonb;
+  tables jsonb := '{}';
+begin
+  if not private.is_platform_admin() then
+    raise exception 'Only the platform owner can do this' using errcode = '42501';
+  end if;
+  foreach t in array private.company_tables() loop
+    execute format('select coalesce(jsonb_agg(to_jsonb(x) order by x.company_id), ''[]'') from public.%I x', t) into rows;
+    tables := tables || jsonb_build_object(t, rows);
+  end loop;
+  tables := jsonb_build_object(
+    'companies', coalesce((select jsonb_agg(to_jsonb(c) order by c.id) from public.companies c), '[]'),
+    'people', coalesce((select jsonb_agg(jsonb_build_object('id', id, 'company_id', company_id, 'name', name, 'email', email, 'mobile', mobile,
+                'role', role, 'active', active, 'platform_admin', platform_admin, 'created_at', created_at) order by company_id, name)
+              from public.profiles), '[]')) || tables;
+  return json_build_object('format', 'lowcaps-erp-backup', 'version', 1, 'scope', 'all companies', 'exported_at', now(),
+    'exported_by', (select email from public.profiles where id = private.uid()), 'tables', tables);
+end $$;
+
 -- Revenue account for the standard types of work (where not chosen yet).
 update public.work_types w set revenue_account_id = a.id
 from public.accounts a
@@ -8540,7 +8597,9 @@ begin
     'public.company_users()',
     'public.platform_companies()',
     'public.platform_update_company(bigint, jsonb)',
-    'public.update_my_mobile(text)'
+    'public.update_my_mobile(text)',
+    'public.export_company_data()',
+    'public.platform_export_all()'
   ] loop
     execute format('revoke all on function %s from public, anon', fn);
     execute format('grant execute on function %s to authenticated', fn);
@@ -8567,7 +8626,8 @@ declare
   keep text[] := array['private.uid()', 'private.current_company()', 'private.assert_writable()', 'private.handle_new_user()',
     'private.handle_user_email_change()', 'private.seed_company(bigint, jsonb)', 'private.standard_accounts()',
     'public.create_company(jsonb)', 'public.invite_user(text, text, text)', 'private.is_platform_admin()',
-    'public.platform_companies()', 'public.platform_update_company(bigint, jsonb)', 'public.update_my_mobile(text)', 'public.me()'];
+    'public.platform_companies()', 'public.platform_update_company(bigint, jsonb)', 'public.update_my_mobile(text)', 'public.me()',
+    'public.platform_export_all()'];
 begin
   for f in select format('%s.%s(%s)', n.nspname, p.proname, oidvectortypes(p.proargtypes)) as sig, p.oid
            from pg_proc p join pg_namespace n on n.oid = p.pronamespace

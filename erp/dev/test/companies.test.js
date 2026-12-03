@@ -196,3 +196,25 @@ test('after the trial: read-only; suspended: no access; the platform owner exten
   await ok(lowcaps, 'platform_update_company', { p_id: companyA, p_data: { status: 'active', max_users: 5 } });
   assert.deepEqual((await ok(amal, 'me')).company.modules, ['crm', 'finance', 'invoices'], 'left as they were when not sent');
 });
+
+test('backups: a company administrator downloads only their own company; the platform owner downloads everything', async () => {
+  const mine = await ok(amal, 'export_company_data');
+  assert.deepEqual([mine.format, mine.scope, mine.company.name], ['lowcaps-erp-backup', 'company', 'Amal Trading']);
+  assert.equal(Object.keys(mine.tables).length, 44, 'people and every table of company data');
+  const names = mine.tables.customers.map(c => c.name);
+  assert.ok(names.includes('Dubai Foods') && !names.includes('Lowcaps Secret Client'), 'own customers only');
+  assert.ok(mine.tables.invoices.every(i => i.company_id === undefined), 'no internal company ids');
+  assert.deepEqual(mine.tables.people.map(p => p.email).sort(), ['amal@amaltrading.ae', 'omar@amaltrading.ae']);
+  assert.equal(mine.tables.accounts.length, (await ok(amal, 'list_accounts', {})).length);
+  assert.ok(!JSON.stringify(mine).includes('secret@client.ae'), 'nothing of Lowcaps anywhere in it');
+
+  const staffer = await signUp('Sara Staff', 'sara@amaltrading.ae', '+971 50 999 0000');
+  await ok(amal, 'invite_user', { p_email: 'sara@amaltrading.ae', p_role: 'staff' });
+  assert.equal((await call(staffer, 'export_company_data')).error.code, '42501', 'administrators only');
+  assert.equal((await call(amal, 'platform_export_all')).error.code, '42501');
+  const all = await ok(lowcaps, 'platform_export_all');
+  assert.equal(all.scope, 'all companies');
+  assert.deepEqual(all.tables.companies.map(c => c.name).sort(), ['Amal Trading', 'Lowcaps']);
+  const custs = all.tables.customers.map(c => c.name);
+  assert.ok(custs.includes('Lowcaps Secret Client') && custs.includes('Dubai Foods'));
+});

@@ -1279,3 +1279,22 @@ test('a new customer company: sign up, set up the company, own empty data, trial
   assert.ok(await owner.isVisible('.nav a.nav-group:has-text("HR")'), 'Lowcaps keeps everything');
   assert.deepEqual(errors.filter(e => !/free trial ended/.test(e)), []);
 });
+
+test('backup: a company administrator downloads their own company as Excel and JSON', { skip: !playwright }, async () => {
+  const errors = [];
+  const amal = await newPage(errors);
+  await signIn(amal, 'amal@amaltrading.test');
+  await amal.goto(base + '#/settings');
+  await amal.waitForSelector('h2:text("Backup")');
+  const [xlsx] = await Promise.all([amal.waitForEvent('download'), amal.click('button:text("Backup (Excel)")')]);
+  assert.match(xlsx.suggestedFilename(), /^Amal-Trading-backup-\d{4}-\d{2}-\d{2}\.xlsx$/);
+  const bytes = fs.readFileSync(await xlsx.path());
+  assert.equal(bytes.subarray(0, 2).toString(), 'PK');
+  assert.ok(bytes.includes('name="About"') && bytes.includes('name="customers"') && bytes.includes('name="journal_lines"'));
+  assert.ok(bytes.includes('Dubai Foods') && !bytes.includes('Gulf Traders LLC'), 'their own data only');
+  const [json] = await Promise.all([amal.waitForEvent('download'), amal.click('button:text("Backup (JSON)")')]);
+  const data = JSON.parse(fs.readFileSync(await json.path(), 'utf8'));
+  assert.deepEqual([data.scope, data.company.name, data.tables.customers.map(c => c.name)], ['company', 'Amal Trading', ['Dubai Foods']]);
+  await amal.waitForSelector('text=Keep it somewhere private');
+  assert.deepEqual(errors, []);
+});
