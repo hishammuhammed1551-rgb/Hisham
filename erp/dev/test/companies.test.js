@@ -125,6 +125,11 @@ test('companies never see or change each other\'s data, and number their documen
   // Nothing reaches the tables except through the functions
   const raw = await db.pool.query("select rolbypassrls, rolsuper from pg_roles where rolname = 'erp_api'");
   assert.deepEqual(raw.rows[0], { rolbypassrls: false, rolsuper: false });
+  const can = await db.pool.query("select has_schema_privilege('erp_api', 'public', 'create') as pub, has_schema_privilege('erp_api', 'private', 'create') as priv");
+  assert.deepEqual(can.rows[0], { pub: false, priv: false }, 'the API role cannot create anything');
+  const owners = await db.pool.query(`select count(*) filter (where pg_get_userbyid(p.proowner) <> 'erp_api') as other, count(*) as all
+    from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'public' and p.proname in ('list_customers', 'save_invoice', 'trial_balance')`);
+  assert.equal(Number(owners.rows[0].other), 0, 'API functions run as erp_api');
 });
 
 test('invitations: invited people join on sign-up with their role; the user limit; another company\'s email', async () => {

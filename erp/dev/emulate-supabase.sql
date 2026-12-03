@@ -30,3 +30,15 @@ grant usage on schema public to anon, authenticated, service_role;
 alter default privileges in schema public grant all on tables    to anon, authenticated, service_role;
 alter default privileges in schema public grant all on sequences to anon, authenticated, service_role;
 alter default privileges in schema public grant all on functions to anon, authenticated, service_role;
+
+-- On Supabase, the SQL editor runs as "postgres", which is NOT a superuser (it can create roles and bypasses
+-- row level security, but ordinary permission checks apply). schema.sql is installed here as an equivalent
+-- role, so anything that would fail on Supabase for lack of permission fails in the tests too.
+create role installer login createrole bypassrls;
+alter schema public owner to installer;
+grant create on database postgres to installer;
+grant usage on schema auth to installer;
+grant all on auth.users to installer;
+-- schema.sql re-creates its triggers on auth.users each time it runs, which works on Supabase.
+alter table auth.users owner to installer;
+grant anon, authenticated, service_role to installer;

@@ -34,7 +34,15 @@ async function startLocalDb({ port = 54329, dir, schemas = [SCHEMA] } = {}) {
 
   const pool = new Pool({ host: '127.0.0.1', port, user: 'postgres', database: 'postgres', max: 5 });
   await pool.query(fs.readFileSync(EMULATION, 'utf8'));
-  for (const file of schemas) await pool.query(fs.readFileSync(file, 'utf8'));
+  // Install as the non-superuser "installer" role, like the Supabase SQL editor (see emulate-supabase.sql).
+  const client = await pool.connect();
+  try {
+    await client.query('set role installer');
+    for (const file of schemas) await client.query(fs.readFileSync(file, 'utf8'));
+  } finally {
+    await client.query('reset role');
+    client.release();
+  }
 
   return {
     pool,

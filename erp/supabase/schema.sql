@@ -8541,6 +8541,9 @@ grant usage on schema public, private to erp_api;
 grant select, insert, update, delete on all tables in schema public to erp_api;
 grant usage, select on all sequences in schema public to erp_api;
 grant execute on all functions in schema private to erp_api;
+-- Handing a function to a new owner needs that owner to be allowed to create in its schema: allowed only
+-- for the hand-over below, and taken away again straight after.
+grant create on schema public, private to erp_api;
 do $$
 declare
   f    record;
@@ -8562,6 +8565,7 @@ begin
     raise exception 'erp_api must not be able to bypass row level security';
   end if;
 end $$;
+revoke create on schema public, private from erp_api;
 
 -- Make the API pick up the new functions straight away.
 notify pgrst, 'reload schema';
