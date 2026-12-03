@@ -263,16 +263,17 @@ function confirmAction(message) {
 // The main menu: one section per module (CRM, Operation, Finance, HR, Settings). Clicking a section opens it
 // (showing its pages) and goes to its main page; the section of the current page is open, the others folded.
 const NAV_GROUPS = [
-  { key: 'crm', label: 'CRM', icon: 'users', home: '#/crm', homeKey: 'crm', show: () => true, items: [
+  { key: 'crm', label: 'CRM', icon: 'users', home: '#/crm', homeKey: 'crm', show: () => hasModule('crm'), items: [
     ['#/crm/leads', 'follow_up', 'Leads', 'crm-leads'], ['#/customers', 'users', 'Customers', 'customers'],
     ['#/crm/contacts', 'users', 'Contacts', 'crm-contacts'], ['#/crm/follow-ups', 'follow_up', 'Follow-ups', 'crm-follow-ups'],
     ['#/crm/opportunities', 'tag', 'Opportunities', 'crm-opportunities'], ['#/crm/quotations', 'invoice', 'Quotations', 'crm-quotations'],
     ['#/crm/pipeline', 'chart', 'Sales pipeline', 'crm-pipeline'], ['#/crm/confirmations', 'task', 'Work confirmation', 'crm-confirmations'],
     ['#/crm/lost', 'note', 'Lost leads', 'crm-lost'], ['#/crm/reports', 'chart', 'CRM reports', 'crm-reports']] },
   { key: 'operation', label: 'Operation', icon: 'task', home: '#/tasks', homeKey: 'tasks', show: () => true, items: [
-    ['#/tasks', 'task', 'Tasks', 'tasks'], ['#/renewals', 'renew', 'Renewals', 'renewals'],
-    ['#/invoices', 'invoice', 'Invoices', 'invoices'], ['#/payments', 'cash', 'Payments', 'payments']] },
-  { key: 'finance', label: 'Finance', icon: 'chart', home: '#/finance', homeKey: 'finance', show: () => isManager(), items: [
+    ['#/customers', 'users', 'Customers', 'customers', 'no-crm'],
+    ['#/tasks', 'task', 'Tasks', 'tasks', 'tasks'], ['#/renewals', 'renew', 'Renewals', 'renewals', 'renewals'],
+    ['#/invoices', 'invoice', 'Invoices', 'invoices', 'invoices'], ['#/payments', 'cash', 'Payments', 'payments', 'invoices']] },
+  { key: 'finance', label: 'Finance', icon: 'chart', home: '#/finance', homeKey: 'finance', show: () => isManager() && hasModule('finance'), items: [
     ['#/finance/receipts', 'cash', 'Receipts', 'finance-receipts'], ['#/finance/credit-notes', 'invoice', 'Credit notes', 'finance-credit-notes'],
     ['#/finance/recurring', 'renew', 'Recurring invoices', 'finance-recurring'], ['#/finance/suppliers', 'users', 'Suppliers', 'finance-suppliers'],
     ['#/finance/bills', 'invoice', 'Bills', 'finance-bills'], ['#/finance/bank', 'cash', 'Bank & cash', 'finance-bank'],
@@ -281,13 +282,29 @@ const NAV_GROUPS = [
     ['#/finance/recurring-journals', 'renew', 'Recurring journals', 'finance-recurring-journals'],
     ['#/finance/schedules', 'follow_up', 'Accruals & prepayments', 'finance-schedules'], ['#/finance/reports', 'chart', 'Reports', 'finance-reports'],
     ['#/finance/accounts', 'tag', 'Chart of accounts', 'finance-accounts']] },
-  { key: 'hr', label: 'HR', icon: 'badge', home: '#/hr', homeKey: 'hr', show: () => true, items: [
+  { key: 'hr', label: 'HR', icon: 'badge', home: '#/hr', homeKey: 'hr', show: () => hasModule('hr'), items: [
     ['#/hr/attendance', 'follow_up', 'Attendance', 'hr-attendance'], ['#/hr/leave', 'meeting', 'Leave', 'hr-leave'],
     ['#/hr/payslips', 'invoice', 'Payslips', 'hr-payslips'], ['#/hr/people', 'users', 'Team', 'hr-people']] },
   { key: 'settings', label: 'Settings', icon: 'gear', home: '#/work-types', homeKey: 'work-types', show: () => isManager(), items: [
     ['#/work-types', 'tag', 'Types', 'work-types'], ['#/users', 'key', 'Users', 'users', 'admin'], ['#/settings', 'gear', 'Company settings', 'settings', 'admin'],
     ['#/platform', 'box', 'Companies (owner)', 'platform', 'platform']] },
 ];
+
+const MODULES = [['crm', 'CRM', 'Leads, opportunities, quotations, pipeline, follow-ups, CRM reports'],
+  ['tasks', 'Tasks', 'Jobs assigned to the team'], ['renewals', 'Renewals', 'VAT, licence and visa reminders'],
+  ['invoices', 'Invoices & payments', 'Proforma and tax invoices, payments received'],
+  ['finance', 'Finance', 'Accounts, bills, bank, VAT return, reports (managers)'], ['hr', 'HR', 'Attendance, leave, payslips, team records']];
+/** Is this part of the ERP switched on for the signed-in person's company? (The platform owner decides.) */
+const hasModule = m => !state.user || !state.user.company || !state.user.company.modules || state.user.company.modules.includes(m);
+const MODULE_OF_PATH = [[/^\/crm/, 'crm'], [/^\/tasks/, 'tasks'], [/^\/renewals/, 'renewals'], [/^\/(invoices|payments)/, 'invoices'],
+  [/^\/finance/, 'finance'], [/^\/hr/, 'hr']];
+
+function viewModuleOff(m) {
+  const label = (MODULES.find(x => x[0] === m) || [m, m])[1];
+  return layout(null, pageHead(label, null),
+    h('section', { class: 'card' }, h('p', {}, `${label} isn't switched on for ${state.user.company.name}. Contact Lowcaps if you'd like to use it.`),
+      h('a', { class: 'btn btn-secondary', href: '#/' }, 'Back to the dashboard')));
+}
 
 const navGroupOf = key => {
   if (!key) return null;
@@ -296,14 +313,19 @@ const navGroupOf = key => {
 };
 
 function navGroups(active, link, isAdmin) {
-  const current = navGroupOf(active);
-  return NAV_GROUPS.filter(g => g.show()).map(g => {
+  const allowed = i => (i[4] !== 'admin' || isAdmin) && (i[4] !== 'platform' || state.user.platform_admin)
+    && (i[4] !== 'no-crm' || !hasModule('crm')) && (!MODULES.some(m => m[0] === i[4]) || hasModule(i[4]));
+  const visible = NAV_GROUPS.filter(g => g.show() && g.items.some(allowed));
+  const owner = key => visible.find(g => g.homeKey === key || g.items.some(i => i[3] === key && allowed(i)));
+  const current = (owner(active) || {}).key;
+  return visible.map(g => {
     const open = g.key === current;
+    const shown = g.items.filter(allowed);
+    const home = g.key === 'operation' && !hasModule('tasks') ? shown[0][0] : g.home;
     const items = h('div', { class: 'nav-items', id: `nav-${g.key}`, hidden: !open },
-      g.items.filter(i => (i[4] !== 'admin' || isAdmin) && (i[4] !== 'platform' || state.user.platform_admin))
-        .map(([href, ic, label, key]) => link(href, ic, label, key)));
+      shown.map(([href, ic, label, key]) => link(href, ic, label, key)));
     const head = h('a', {
-      class: 'nav-group', href: g.home, 'aria-expanded': String(open), 'aria-controls': `nav-${g.key}`,
+      class: 'nav-group', href: home, 'aria-expanded': String(open), 'aria-controls': `nav-${g.key}`,
       'aria-current': active === g.homeKey && !g.items.some(i => i[3] === active) ? 'page' : null,
       onclick: e => {
         if (!open) return; // another module: go to its main page, which opens it
@@ -477,9 +499,9 @@ async function viewDashboard() {
   const [d, hr] = await Promise.all([rpc('dashboard'), rpc('my_hr')]);
   const weekend = hr.settings.weekend_days.includes(new Date(hr.today + 'T00:00:00').getDay());
   const hrNotices = [
-    !hr.attendance && !hr.on_leave && !weekend && h('p', { class: 'notice' }, 'You haven\'t signed in today. ',
+    hasModule('hr') && !hr.attendance && !hr.on_leave && !weekend && h('p', { class: 'notice' }, 'You haven\'t signed in today. ',
       h('a', { href: '#/hr' }, 'Sign in now')),
-    hr.pendingApprovals > 0 && h('p', { class: 'notice' },
+    hasModule('hr') && hr.pendingApprovals > 0 && h('p', { class: 'notice' },
       h('a', { href: '#/hr/leave' }, `${hr.pendingApprovals} leave request${hr.pendingApprovals > 1 ? 's are' : ' is'} waiting for approval`)),
   ];
   const stat = (label, value, href) =>
@@ -497,20 +519,20 @@ async function viewDashboard() {
 
   return layout('dashboard',
     pageHead(`Hello, ${state.user.name.split(' ')[0]}`, `Here's where things stand today, ${fmtDate(d.today)}.`, [
-      isManager() && h('a', { class: 'btn btn-secondary', href: '#/tasks/new' }, '+ New task'),
+      isManager() && hasModule('tasks') && h('a', { class: 'btn btn-secondary', href: '#/tasks/new' }, '+ New task'),
       h('a', { class: 'btn btn-primary', href: '#/customers/new' }, '+ New customer'),
     ]),
     hrNotices,
     h('div', { class: 'grid stats' },
       stat('Active customers', d.counts.active, '#/customers?status=active'),
       stat('Open leads', d.counts.lead, '#/customers?status=lead'),
-      stat('My open tasks', d.myOpenTasks, '#/tasks?assignee=me'),
-      isManager()
+      hasModule('tasks') && stat('My open tasks', d.myOpenTasks, '#/tasks?assignee=me'),
+      isManager() && hasModule('tasks')
         ? stat('Overdue tasks (team)', d.overdueTasks, '#/tasks')
         : stat('Customers I own', d.myCustomers, '#/customers?owner=me')),
     h('div', { class: 'grid two-col' },
       h('div', {},
-        h('section', { class: 'card' },
+        hasModule('renewals') && h('section', { class: 'card' },
           h('div', { class: 'card-head' }, h('h2', {}, 'Renewals due'),
             d.renewalsOverdue > 0 && h('span', { class: 'badge badge-overdue' }, `${d.renewalsOverdue} overdue`),
             h('a', { class: 'btn btn-secondary btn-sm', href: '#/renewals' }, 'See all')),
@@ -525,7 +547,7 @@ async function viewDashboard() {
             : h('p', { class: 'empty' }, 'No renewals due right now.'),
           d.renewalsDueCount > d.renewalsDue.length && h('p', { class: 'notice-inline' },
             h('a', { href: '#/renewals' }, `See all ${d.renewalsDueCount} renewals due`))),
-        h('section', { class: 'card' },
+        hasModule('tasks') && h('section', { class: 'card' },
           h('div', { class: 'card-head' }, h('h2', {}, 'My tasks'),
             h('a', { class: 'btn btn-secondary btn-sm', href: '#/tasks?assignee=me' }, 'See all')),
           d.myTasks.length
@@ -538,7 +560,7 @@ async function viewDashboard() {
             : h('p', { class: 'empty' }, 'No open tasks assigned to you.'),
           isManager() && d.unassignedTasks > 0 && h('p', { class: 'notice notice-inline' },
             h('a', { href: '#/tasks?assignee=none' }, `${d.unassignedTasks} open task${d.unassignedTasks > 1 ? 's have' : ' has'} no one assigned`))),
-        isManager() && h('section', { class: 'card' },
+        isManager() && hasModule('invoices') && hasModule('tasks') && h('section', { class: 'card' },
           h('div', { class: 'card-head' }, h('h2', {}, 'Ready to invoice')),
           d.toInvoice.length
             ? h('ul', { class: 'list' }, d.toInvoice.map(t => h('li', {},
@@ -548,7 +570,7 @@ async function viewDashboard() {
                   h('div', { class: 'meta' }, `${t.customer_name}${t.completed_at ? ' · done ' + fmtDate(t.completed_at) : ''}`)),
                 h('a', { class: 'btn btn-primary btn-sm', href: `#/invoices/new?kind=tax&task=${t.id}` }, 'Create tax invoice'))))
             : h('p', { class: 'empty' }, 'Every finished task has a tax invoice.')),
-        isManager() && h('section', { class: 'card' },
+        isManager() && hasModule('invoices') && h('section', { class: 'card' },
           h('div', { class: 'card-head' }, h('h2', {}, 'Money owed to us'),
             h('a', { class: 'btn btn-secondary btn-sm', href: '#/invoices?status=unpaid' }, 'See all')),
           h('dl', { class: 'pay-summary' },
@@ -773,7 +795,7 @@ function contactDialog(customerId, contact, refresh) {
 
 async function viewCustomer(id) {
   const { customer: c, today } = await rpc('get_customer', { p_id: id });
-  const salesCards = await customerSalesCards(c);
+  const salesCards = hasModule('crm') ? await customerSalesCards(c) : null;
   const refresh = () => render();
   const isAdmin = state.user.role === 'admin';
 
@@ -890,10 +912,10 @@ async function viewCustomer(id) {
 
   return layout('customers',
     pageHead(c.name, null, [
-      c.status === 'lead' && !c.lost_at && h('button', { class: 'btn btn-danger', onclick: () => lostReasonDialog(`Mark ${c.name} as lost`,
+      hasModule('crm') && c.status === 'lead' && !c.lost_at && h('button', { class: 'btn btn-danger', onclick: () => lostReasonDialog(`Mark ${c.name} as lost`,
         data => rpc('set_lead_lost', { p_customer: id, p_lost: true, p_reason: Number(data.reason_id), p_note: data.note })) }, 'Mark as lost'),
-      isManager() && h('a', { class: 'btn btn-secondary', href: `#/finance/customers/${id}/statement` }, 'Statement'),
-      isManager() && h('a', { class: 'btn btn-secondary', href: `#/finance/receipts/new?customer=${id}` }, '+ Receipt'),
+      isManager() && hasModule('finance') && h('a', { class: 'btn btn-secondary', href: `#/finance/customers/${id}/statement` }, 'Statement'),
+      isManager() && hasModule('finance') && h('a', { class: 'btn btn-secondary', href: `#/finance/receipts/new?customer=${id}` }, '+ Receipt'),
       h('a', { class: 'btn btn-secondary', href: `#/customers/${id}/edit` }, 'Edit'),
       isManager() && h('button', {
         class: 'btn btn-danger',
@@ -915,8 +937,8 @@ async function viewCustomer(id) {
           c.notes && [h('h3', { class: 'notes-heading' }, 'Notes'), h('p', { class: 'prewrap' }, c.notes)]),
         salesCards,
         contacts,
-        tasksCard,
-        h('section', { class: 'card' },
+        hasModule('tasks') && tasksCard,
+        hasModule('invoices') && h('section', { class: 'card' },
           h('div', { class: 'card-head' }, h('h2', {}, 'Invoices'),
             isManager() && h('a', { class: 'btn btn-secondary btn-sm', href: `#/invoices/new?kind=proforma&customer=${id}` }, '+ Proforma')),
           c.invoices.length
@@ -927,7 +949,7 @@ async function viewCustomer(id) {
                 h('div', { class: 'badge-stack' }, h('strong', {}, money(i.total)), balanceText(i) && h('span', { class: 'meta' }, balanceText(i)),
                   invoiceStateBadge(i, today)))))
             : h('p', { class: 'empty' }, 'No invoices yet.')),
-        h('section', { class: 'card' },
+        hasModule('renewals') && h('section', { class: 'card' },
           h('div', { class: 'card-head' }, h('h2', {}, 'Renewals'),
             h('a', { class: 'btn btn-secondary btn-sm', href: `#/renewals/new?customer=${id}` }, '+ Add renewal')),
           c.renewals.length
@@ -6383,10 +6405,16 @@ function platformDialog(c) {
       endField,
       field('Users allowed', input('max_users', c.max_users, { type: 'number', min: 1, max: 500, required: true })),
       field('Your notes (only you see these)', textarea('notes', c.notes, { rows: 2, maxlength: 2000 }), { full: true })),
+    h('fieldset', { class: 'field modules-box', 'data-field': 'modules' },
+      h('legend', {}, 'Modules switched on'),
+      MODULES.map(([key, label, hint]) => h('label', { class: 'check' },
+        h('input', { type: 'checkbox', class: 'module-switch', value: key, checked: (c.modules || []).includes(key) }),
+        h('span', {}, h('strong', {}, label), h('span', { class: 'muted' }, ` · ${hint}`))))),
     h('div', { class: 'btn-row' },
       h('button', { class: 'btn btn-primary', type: 'submit' }, 'Save'),
       h('button', { class: 'btn btn-secondary', type: 'button', onclick: () => dlg.close() }, 'Cancel'))),
   async data => {
+    data.modules = [...dlg.querySelectorAll('.module-switch')].filter(x => x.checked).map(x => x.value);
     await rpc('platform_update_company', { p_id: c.id, p_data: data });
     dlg.close();
     toast('Saved');
@@ -6414,7 +6442,8 @@ async function viewPlatform() {
         h('td', {}, h('strong', {}, c.name), h('div', { class: 'meta muted' }, [c.industry, c.emirate, `since ${fmtDate(c.created_at)}`].filter(Boolean).join(' · '))),
         h('td', {}, c.owner ? [c.owner.name, h('div', { class: 'meta' },
           h('a', { href: `mailto:${c.owner.email}` }, c.owner.email), c.owner.mobile && [' · ', h('a', { href: `tel:${c.owner.mobile.replace(/[^+\d]/g, '')}` }, c.owner.mobile)])] : '—'),
-        h('td', {}, companyStatusBadge(c), c.notes && h('div', { class: 'meta muted' }, c.notes)),
+        h('td', {}, companyStatusBadge(c), (c.modules || []).length < MODULES.length && h('div', { class: 'meta muted' },
+          `Modules: ${MODULES.filter(m => (c.modules || []).includes(m[0])).map(m => m[1]).join(', ')}`), c.notes && h('div', { class: 'meta muted' }, c.notes)),
         h('td', { class: 'num' }, `${c.users}${c.invited ? ` (+${c.invited})` : ''} / ${c.max_users}`),
         h('td', { class: 'hide-sm' }, c.last_entry ? fmtDate(c.last_entry, true) : h('span', { class: 'muted' }, '—'), h('div', { class: 'meta muted' }, `${c.invoices} invoices`)),
         h('td', {}, c.id !== state.user.company_id ? h('button', { class: 'btn btn-secondary btn-sm', onclick: () => platformDialog(c) }, 'Manage') : h('span', { class: 'muted' }, 'Your company')))))))));
@@ -6505,6 +6534,7 @@ async function render() {
       else if (!state.user.active) view = viewPending();
       else if (publicPages[path]) { location.hash = isEmployee() ? '#/hr' : '#/'; return; }
       else if (isEmployee() && !path.startsWith('/hr') && path !== '/account') { location.hash = '#/hr'; return; }
+      else if (MODULE_OF_PATH.some(([re, mod]) => re.test(path) && !hasModule(mod))) view = viewModuleOff(MODULE_OF_PATH.find(([re]) => re.test(path))[1]);
       else if (path === '/hr') view = await viewMyHr();
       else if (path === '/hr/attendance') view = await viewAttendance(params);
       else if (path === '/hr/leave') view = await viewLeave(params);

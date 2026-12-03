@@ -182,4 +182,17 @@ test('after the trial: read-only; suspended: no access; the platform owner exten
   await ok(lowcaps, 'platform_update_company', { p_id: companyA, p_data: { status: 'active', max_users: 5 } });
   assert.equal((await call(amal, 'list_customers', {})).error, null);
   assert.equal((await ok(amal, 'me')).company.days_left, null, 'active: no trial countdown');
+
+  // Modules: all on by default; the platform owner switches them per company
+  assert.deepEqual((await ok(amal, 'me')).company.modules, ['crm', 'tasks', 'renewals', 'invoices', 'finance', 'hr']);
+  assert.deepEqual((await call(lowcaps, 'platform_update_company', { p_id: companyA, p_data: { status: 'active', max_users: 5, modules: ['crm', 'payroll'] } })).error.fields,
+    { modules: 'Unknown module' });
+  assert.deepEqual((await call(lowcaps, 'platform_update_company', { p_id: companyA, p_data: { status: 'active', max_users: 5, modules: [] } })).error.fields,
+    { modules: 'Switch on at least one module' });
+  await ok(lowcaps, 'platform_update_company', { p_id: companyA, p_data: { status: 'active', max_users: 5, modules: ['invoices', 'crm', 'finance'] } });
+  assert.deepEqual((await ok(amal, 'me')).company.modules, ['crm', 'finance', 'invoices']);
+  assert.deepEqual((await ok(lowcaps, 'platform_companies')).find(c => c.id === companyA).modules, ['crm', 'finance', 'invoices']);
+  assert.deepEqual((await ok(lowcaps, 'me')).company.modules, ['crm', 'tasks', 'renewals', 'invoices', 'finance', 'hr'], 'Lowcaps unchanged');
+  await ok(lowcaps, 'platform_update_company', { p_id: companyA, p_data: { status: 'active', max_users: 5 } });
+  assert.deepEqual((await ok(amal, 'me')).company.modules, ['crm', 'finance', 'invoices'], 'left as they were when not sent');
 });

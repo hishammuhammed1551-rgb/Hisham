@@ -1259,5 +1259,23 @@ test('a new customer company: sign up, set up the company, own empty data, trial
   await amal.click('button:text("Create customer")');
   await amal.waitForSelector('h1:text("Dubai Foods")');
   assert.equal(await amal.locator('.trial-bar').count(), 0, 'no banner once active');
+
+  // The owner switches Renewals and HR off for this company: gone from its menu, dashboard and pages
+  await owner.click('tr:has-text("Amal Trading") button:text("Manage")');
+  await owner.uncheck('dialog .module-switch[value=renewals]');
+  await owner.uncheck('dialog .module-switch[value=hr]');
+  if (SHOTS) await owner.screenshot({ path: `${SHOTS}/platform-modules.png` });
+  await owner.click('dialog button:text("Save")');
+  await owner.waitForSelector('tr:has-text("Amal Trading") .meta:has-text("Modules: CRM, Tasks, Invoices & payments, Finance")');
+  await amal.goto(base + '#/');
+  await amal.reload();
+  await amal.waitForSelector('h1:has-text("Hello, Amal")');
+  assert.equal(await amal.locator('.nav a.nav-group:has-text("HR")').count(), 0);
+  assert.equal(await amal.isVisible('h2:text("Renewals due")'), false);
+  await amal.goto(base + '#/renewals');
+  await amal.waitForSelector('text=Renewals isn\'t switched on for Amal Trading');
+  await owner.goto(base + '#/renewals');
+  await owner.waitForSelector('h1:text("Renewals")');
+  assert.ok(await owner.isVisible('.nav a.nav-group:has-text("HR")'), 'Lowcaps keeps everything');
   assert.deepEqual(errors.filter(e => !/free trial ended/.test(e)), []);
 });

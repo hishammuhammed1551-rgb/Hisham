@@ -421,3 +421,6 @@ td.center, th.center { text-align: center; }
 .trial-bar.trial-soon { background: #fff4d6; color: #7a5a00; }
 .trial-bar.trial-ended { background: #f9e1df; color: #9a2a22; font-weight: 600; }
 .sidebar-company { display: block; font-size: 0.8rem; color: var(--color-primary); font-weight: 600; margin-top: 0.15rem; }
+
+.modules-box { border: 1px solid var(--color-border); border-radius: 8px; padding: 0.6rem 0.9rem; display: grid; gap: 0.35rem; margin: 0; }
+.modules-box legend { font-weight: 600; padding: 0 0.3rem; }
