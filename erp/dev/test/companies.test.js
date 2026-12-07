@@ -200,7 +200,7 @@ test('after the trial: read-only; suspended: no access; the platform owner exten
 test('backups: a company administrator downloads only their own company; the platform owner downloads everything', async () => {
   const mine = await ok(amal, 'export_company_data');
   assert.deepEqual([mine.format, mine.scope, mine.company.name], ['lowcaps-erp-backup', 'company', 'Amal Trading']);
-  assert.equal(Object.keys(mine.tables).length, 44, 'people and every table of company data');
+  assert.equal(Object.keys(mine.tables).length, 49, 'people and every table of company data');
   const names = mine.tables.customers.map(c => c.name);
   assert.ok(names.includes('Dubai Foods') && !names.includes('Lowcaps Secret Client'), 'own customers only');
   assert.ok(mine.tables.invoices.every(i => i.company_id === undefined), 'no internal company ids');

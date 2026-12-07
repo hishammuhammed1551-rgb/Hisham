@@ -281,7 +281,9 @@ const NAV_GROUPS = [
     ['#/finance/vat', 'tag', 'VAT return', 'finance-vat'], ['#/finance/journals', 'note', 'Journal entries', 'finance-journals'],
     ['#/finance/recurring-journals', 'renew', 'Recurring journals', 'finance-recurring-journals'],
     ['#/finance/schedules', 'follow_up', 'Accruals & prepayments', 'finance-schedules'], ['#/finance/reports', 'chart', 'Reports', 'finance-reports'],
-    ['#/finance/accounts', 'tag', 'Chart of accounts', 'finance-accounts']] },
+    ['#/finance/accounts', 'tag', 'Chart of accounts', 'finance-accounts'], ['#/finance/close', 'task', 'Month-end close', 'finance-close'],
+    ['#/finance/budgets', 'chart', 'Budgets', 'finance-budgets'], ['#/finance/checks', 'task', 'Ledger checks', 'finance-checks'],
+    ['#/finance/approvals', 'key', 'Journal approvals', 'finance-approvals'], ['#/finance/audit', 'note', 'Audit trail', 'finance-audit']] },
   { key: 'hr', label: 'HR', icon: 'badge', home: '#/hr', homeKey: 'hr', show: () => hasModule('hr'), items: [
     ['#/hr/attendance', 'follow_up', 'Attendance', 'hr-attendance'], ['#/hr/leave', 'meeting', 'Leave', 'hr-leave'],
     ['#/hr/payslips', 'invoice', 'Payslips', 'hr-payslips'], ['#/hr/people', 'users', 'Team', 'hr-people']] },
@@ -1825,6 +1827,14 @@ async function viewCompanySettings() {
       field('SWIFT / BIC', input('swift', c.swift, { maxlength: 20 })),
       field('Note printed on every invoice (optional)', textarea('invoice_notes', c.invoice_notes, { rows: 2, maxlength: 2000,
         placeholder: 'e.g. Thank you for your business. Please quote the invoice number with your payment.' }), { full: true }),
+      h('div', { class: 'field full controls-box' },
+        h('label', {}, 'Finance controls'),
+        h('label', { class: 'check' }, h('input', { type: 'checkbox', name: 'journal_approval', checked: !!c.journal_approval }),
+          'Manual journals need a second manager\'s approval before they are posted'),
+        h('div', { class: 'form-grid' },
+          field('Flag variances from (%)', input('variance_pct', c.variance_pct ?? 10, { type: 'number', min: 1, max: 100 })),
+          field('and at least (AED)', input('variance_amount', c.variance_amount ?? 1000, { type: 'number', min: 0, step: '0.01' }))),
+        h('div', { class: 'hint' }, 'Used to highlight big differences in budget vs actual and in report comparisons.')),
       field('Quotations valid for (days)', input('quotation_valid_days', c.quotation_valid_days ?? 30, { type: 'number', min: 1, max: 365 })),
       field('Standard terms on quotations (optional)', textarea('quotation_terms', c.quotation_terms, { rows: 3, maxlength: 3000,
         placeholder: 'e.g. Prices exclude duty and port charges unless stated. 50% advance, balance on completion.' }), { full: true })),
@@ -3354,7 +3364,13 @@ async function viewJournalNew(params) {
       debit: r.querySelector('.j-dr').value, credit: r.querySelector('.j-cr').value,
       customer_id: r.querySelector('.j-cust') ? r.querySelector('.j-cust').value : null,
     }));
-    const id = await rpc('post_manual_journal', { p_data: data });
+    const res = await rpc('submit_manual_journal', { p_data: data });
+    if (res.draft_id) {
+      toast('Sent for approval: someone else approves it before it is posted');
+      location.hash = '#/finance/approvals';
+      return;
+    }
+    const id = res.journal_id;
     toast('Entry posted');
     location.hash = `#/finance/journals/${id}`;
   });
@@ -3504,15 +3520,20 @@ async function viewReports(params) {
   const from = params.from || `${t.slice(0, 4)}-01-01`;
   const to = params.to || t;
   const go = changes => {
-    const n = new URLSearchParams({ report, from, to, ...(params.by ? { by: params.by } : {}), ...(params.detail ? { detail: params.detail } : {}), ...changes });
+    const n = new URLSearchParams({ report, from, to, ...(params.by ? { by: params.by } : {}), ...(params.detail ? { detail: params.detail } : {}),
+      ...(params.compare ? { compare: params.compare } : {}), ...changes });
+    for (const [k, v] of [...n]) if (!v) n.delete(k);
     location.hash = '#/finance/reports?' + n;
   };
-  const tabs = h('div', { class: 'tabs' }, [['pl', 'Profit & loss'], ['bs', 'Balance sheet'], ['cf', 'Cash flow'], ['tb', 'Trial balance'], ['profit', 'Profitability'], ['ar', 'Receivables ageing'], ['ap', 'Payables ageing']].map(([k, label]) =>
+  const tabs = h('div', { class: 'tabs' }, [['pl', 'Profit & loss'], ['bs', 'Balance sheet'], ['budget', 'Budget vs actual'], ['cf', 'Cash flow'], ['tb', 'Trial balance'], ['profit', 'Profitability'], ['ar', 'Receivables ageing'], ['ap', 'Payables ageing']].map(([k, label]) =>
     h('button', { type: 'button', 'aria-pressed': String(report === k), onclick: () => go({ report: k }) }, label)));
   const dates = h('div', { class: 'filters report-dates' },
     !['bs', 'ap', 'ar'].includes(report) && input('from', from, { type: 'date', 'aria-label': 'From', onchange: e => go({ from: e.target.value }) }),
     input('to', to, { type: 'date', 'aria-label': ['bs', 'ap', 'ar'].includes(report) ? 'As at' : 'To', onchange: e => go({ to: e.target.value }) }),
-    !['bs', 'ap', 'ar'].includes(report) && periodPresets(from, to, (f, t2) => go({ from: f, to: t2 })));
+    !['bs', 'ap', 'ar'].includes(report) && periodPresets(from, to, (f, t2) => go({ from: f, to: t2 })),
+    ['pl', 'bs'].includes(report) && select('compare', params.compare || '', [['', 'No comparison'], ['prev', 'Compare: previous period'],
+      ['ly', 'Compare: same period last year'], ...(report === 'pl' ? [['budget', 'Compare: budget']] : [])],
+    { 'aria-label': 'Compare with', onchange: e => go({ compare: e.target.value }) }));
   const ledgerLink = (r, text) => h('a', { class: 'row-link', href: `#/finance/ledger/${r.id}?from=${report === 'bs' ? `${to.slice(0, 4)}-01-01` : from}&to=${to}` }, text);
 
   let body;
@@ -3522,7 +3543,11 @@ async function viewReports(params) {
   let title = '';
   let subtitle = '';
 
-  if (report === 'cf') {
+  if (['pl', 'bs'].includes(report) && params.compare && (report === 'pl' || params.compare !== 'budget')) {
+    ({ title, subtitle, header, exportRows, numCols, body } = await compareReport(report, from, to, params.compare, ledgerLink));
+  } else if (report === 'budget') {
+    ({ title, subtitle, header, exportRows, numCols, body } = await budgetReport(from, to, ledgerLink));
+  } else if (report === 'cf') {
     ({ title, subtitle, header, exportRows, numCols, body } = await cashFlowReport(from, to));
   } else if (report === 'profit') {
     ({ title, subtitle, header, exportRows, numCols, body } = await profitabilityReport(from, to, params.by || 'customer', go));
@@ -6311,6 +6336,391 @@ function lostReasonsCard(reasons, refresh) {
       h('button', { class: 'btn btn-secondary btn-sm', onclick: () => edit(r) }, 'Edit')))));
 }
 
+// ---------- finance controls: comparison and budget reports ----------
+
+const COMPARE = { prev: 'Previous period', ly: 'Same period last year', budget: 'Budget' };
+const isoDate = d => d.toISOString().slice(0, 10);
+const addMonthsIso = (ymd, n) => { const d = new Date(ymd + 'T00:00:00Z'); const day = d.getUTCDate(); d.setUTCDate(1); d.setUTCMonth(d.getUTCMonth() + n);
+  const last = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate(); d.setUTCDate(Math.min(day, last)); return isoDate(d); };
+const isMonthEnd = ymd => addMonthsIso(ymd, 0) === isoDate(new Date(Date.UTC(Number(ymd.slice(0, 4)), Number(ymd.slice(5, 7)), 0)));
+
+/** The comparison period for from–to: the one just before it (whole months if it is whole months), or a year earlier. */
+function comparePeriod(from, to, mode) {
+  if (mode === 'ly') return [addMonthsIso(from, -12), addMonthsIso(to, -12)];
+  const wholeMonths = from.slice(8) === '01' && isMonthEnd(to);
+  if (wholeMonths) {
+    const months = (Number(to.slice(0, 4)) - Number(from.slice(0, 4))) * 12 + Number(to.slice(5, 7)) - Number(from.slice(5, 7)) + 1;
+    const f2 = addMonthsIso(from, -months);
+    return [f2, isoDate(new Date(Date.parse(from + 'T00:00:00Z') - 86400000))];
+  }
+  const days = Math.round((Date.parse(to) - Date.parse(from)) / 86400000) + 1;
+  const t2 = isoDate(new Date(Date.parse(from + 'T00:00:00Z') - 86400000));
+  return [isoDate(new Date(Date.parse(t2 + 'T00:00:00Z') - (days - 1) * 86400000)), t2];
+}
+
+/** Rows of [label, a, b] with change and %; big changes (both over the thresholds) flagged. good(a,b) says if the change is good. */
+function compareTable(colA, colB, sections, th, kind) {
+  const exportRows = [];
+  const pct = (a, b) => (Number(b) ? (a - b) / Math.abs(b) * 100 : null);
+  const flag = (a, b) => Math.abs(a - b) >= th.amount && (pct(a, b) === null ? a !== 0 : Math.abs(pct(a, b)) >= th.pct);
+  const cells = (a, b, good) => {
+    const ch = round2(a - b); const p = pct(a, b);
+    const cls = flag(a, b) ? (good === null ? 'flag' : good ? 'flag flag-good' : 'flag flag-bad') : '';
+    return [h('td', { class: 'num' }, amount(a)), h('td', { class: 'num' }, amount(b)),
+      h('td', { class: `num ${cls}` }, amount(ch)), h('td', { class: `num ${cls}` }, p === null ? '—' : `${p >= 0 ? '+' : ''}${p.toFixed(1)}%`)];
+  };
+  const exp = (label, a, b, bold) => { const row = [label, amount(a), amount(b), amount(round2(a - b)), pct(a, b) === null ? '' : `${pct(a, b).toFixed(1)}%`];
+    exportRows.push(bold ? row.map(x => ({ text: x })) : row); };
+  const body = [];
+  let flagged = 0;
+  for (const s of sections) {
+    if (s.heading) { body.push(h('tr', { class: 'section-row' }, h('td', { colspan: 5 }, s.heading))); exportRows.push([{ text: s.heading }, '', '', '', '']); continue; }
+    if (flag(s.a, s.b) && !s.total) flagged++;
+    const good = s.sign === undefined ? null : (s.a - s.b) * s.sign >= 0;
+    body.push(h('tr', { class: s.grand ? 'grand-row' : s.total ? 'total-row' : '' }, h('td', {}, s.link || s.label), cells(s.a, s.b, good)));
+    exp(s.label, s.a, s.b, s.total || s.grand);
+  }
+  return {
+    exportRows, flagged,
+    body: [
+      h('div', { class: 'table-wrap' }, h('table', { class: 'report' },
+        h('thead', {}, h('tr', {}, h('th', {}, ''), h('th', { class: 'num' }, colA), h('th', { class: 'num' }, colB), h('th', { class: 'num' }, 'Change'), h('th', { class: 'num' }, '%'))),
+        h('tbody', {}, body))),
+      h('p', { class: 'hint' }, `Highlighted: changes of at least ${th.pct}% and AED ${amount(th.amount)} (set in Company settings)${kind === 'pl' ? '; green is better for profit, red is worse' : ''}. `,
+        flagged ? `${flagged} line${flagged === 1 ? '' : 's'} to explain.` : 'Nothing over the thresholds.')],
+  };
+}
+
+async function compareReport(report, from, to, compare, ledgerLink) {
+  const settings = await rpc('get_company_settings');
+  const th = { pct: settings.variance_pct ?? 10, amount: Number(settings.variance_amount ?? 1000) };
+  const header = ['Account', 'This period', COMPARE[compare], 'Change', '%'];
+  if (report === 'pl') {
+    let a; let b; let colB; let sub;
+    if (compare === 'budget') {
+      const v = await rpc('budget_vs_actual', { p_from: from, p_to: to });
+      a = v.rows.map(r => ({ ...r, amount: r.actual })); b = v.rows.map(r => ({ ...r, amount: r.budget }));
+      colB = 'Budget'; sub = `${fmtDate(v.from)} – ${fmtDate(v.to)} against the budget`;
+    } else {
+      const [f2, t2] = comparePeriod(from, to, compare);
+      [a, b] = await Promise.all([rpc('profit_loss', { p_from: from, p_to: to }).then(x => x.rows), rpc('profit_loss', { p_from: f2, p_to: t2 }).then(x => x.rows)]);
+      colB = `${fmtDate(f2)} – ${fmtDate(t2)}`; sub = `${fmtDate(from)} – ${fmtDate(to)} compared with ${fmtDate(f2)} – ${fmtDate(t2)}`;
+    }
+    const all = new Map();
+    for (const r of [...a, ...b]) all.set(r.id, r);
+    const val = (list, id) => Number((list.find(r => r.id === id) || {}).amount || 0);
+    const sumOf = (list, st) => list.filter(r => st.includes(r.subtype)).reduce((t, r) => t + Number(r.amount), 0);
+    const sections = [];
+    const section = (label, st, sign) => {
+      sections.push({ heading: label });
+      [...all.values()].filter(r => st.includes(r.subtype)).sort((x, y) => x.code.localeCompare(y.code))
+        .forEach(r => sections.push({ label: `${r.code} ${r.name}`, link: ledgerLink(r, `${r.code} · ${r.name}`), a: val(a, r.id), b: val(b, r.id), sign }));
+      sections.push({ label: `Total ${label.toLowerCase()}`, a: sumOf(a, st), b: sumOf(b, st), total: true, sign });
+    };
+    section('Revenue', ['revenue'], 1); section('Cost of sales', ['cost_of_sales'], -1);
+    const gross = l => sumOf(l, ['revenue']) - sumOf(l, ['cost_of_sales']);
+    sections.push({ label: 'Gross profit', a: gross(a), b: gross(b), grand: true, sign: 1 });
+    section('Operating expenses', ['expense'], -1); section('Other income', ['other_income'], 1);
+    const net = l => gross(l) - sumOf(l, ['expense']) + sumOf(l, ['other_income']);
+    sections.push({ label: 'Net profit', a: net(a), b: net(b), grand: true, sign: 1 });
+    const t = compareTable('This period', colB, sections, th, 'pl');
+    return { title: compare === 'budget' ? 'Profit and loss: budget vs actual' : 'Profit and loss compared', subtitle: sub, header: header.map((x, i) => (i === 2 ? colB : x)),
+      exportRows: t.exportRows, numCols: [1, 2, 3], body: t.body };
+  }
+  const t2 = compare === 'ly' ? addMonthsIso(to, -12) : isMonthEnd(to) ? isoDate(new Date(Date.UTC(Number(to.slice(0, 4)), Number(to.slice(5, 7)) - 1, 0))) : addMonthsIso(to, -1);
+  const [a, b] = await Promise.all([rpc('balance_sheet', { p_as_of: to }), rpc('balance_sheet', { p_as_of: t2 })]);
+  const all = new Map();
+  for (const r of [...a.rows, ...b.rows]) all.set(r.id, r);
+  const val = (bs, id) => Number((bs.rows.find(r => r.id === id) || {}).amount || 0);
+  const tot = (bs, type) => bs.rows.filter(r => r.type === type).reduce((s, r) => s + Number(r.amount), 0);
+  const sections = [];
+  for (const [type, label] of [['asset', 'Assets'], ['liability', 'Liabilities'], ['equity', 'Equity']]) {
+    sections.push({ heading: label });
+    [...all.values()].filter(r => r.type === type).sort((x, y) => x.code.localeCompare(y.code))
+      .forEach(r => sections.push({ label: `${r.code} ${r.name}`, link: ledgerLink(r, `${r.code} · ${r.name}`), a: val(a, r.id), b: val(b, r.id) }));
+    if (type === 'equity') sections.push({ label: 'Profit for the year to date', a: Number(a.current_year_profit), b: Number(b.current_year_profit) });
+    sections.push({ label: `Total ${label.toLowerCase()}`, a: tot(a, type) + (type === 'equity' ? Number(a.current_year_profit) : 0),
+      b: tot(b, type) + (type === 'equity' ? Number(b.current_year_profit) : 0), total: true });
+  }
+  const t = compareTable(`At ${fmtDate(to)}`, `At ${fmtDate(t2)}`, sections, th, 'bs');
+  return { title: 'Balance sheet compared', subtitle: `At ${fmtDate(to)} compared with ${fmtDate(t2)}`,
+    header: ['Account', `At ${fmtDate(to)}`, `At ${fmtDate(t2)}`, 'Change', '%'], exportRows: t.exportRows, numCols: [1, 2, 3], body: t.body };
+}
+
+// ---------- budgets ----------
+
+const MONTH_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+async function viewBudgets(params) {
+  const year = Number(params.year) || Number(localToday().slice(0, 4));
+  const b = await rpc('get_budget', { p_year: year });
+  const tbody = h('tbody', {});
+  const groups = [['revenue', 'Revenue'], ['other_income', 'Other income'], ['cost_of_sales', 'Cost of sales'], ['expense', 'Operating expenses']];
+  const rowTotal = tr => [...tr.querySelectorAll('.bud')].reduce((t, el) => t + (Number(el.value) || 0), 0);
+  const footer = h('tfoot', {});
+  const recalc = () => {
+    for (const tr of tbody.querySelectorAll('tr[data-account]')) tr.querySelector('.bud-total').textContent = amount(rowTotal(tr));
+    const income = [...tbody.querySelectorAll('tr[data-type=income]')].reduce((t, tr) => t + rowTotal(tr), 0);
+    const expense = [...tbody.querySelectorAll('tr[data-type=expense]')].reduce((t, tr) => t + rowTotal(tr), 0);
+    footer.replaceChildren(h('tr', { class: 'total-row' }, h('td', {}, 'Budgeted profit'), h('td', { colspan: 12 }), h('td', { class: 'num' }, amount(income - expense)), h('td', {})));
+  };
+  const spread = tr => {
+    const total = Number(prompt('Total for the year (AED), spread evenly over 12 months:', String(rowTotal(tr) || '')));
+    if (!Number.isFinite(total) || total < 0) return;
+    const each = Math.floor(total / 12 * 100) / 100;
+    tr.querySelectorAll('.bud').forEach((el, i) => { el.value = i < 11 ? each.toFixed(2) : round2(total - each * 11).toFixed(2); });
+    recalc();
+  };
+  for (const [st, label] of groups) {
+    const rows = b.rows.filter(r => r.subtype === st);
+    if (!rows.length) continue;
+    tbody.append(h('tr', { class: 'section-row' }, h('td', { colspan: 15 }, label)));
+    for (const r of rows) {
+      const tr = h('tr', { 'data-account': String(r.id), 'data-type': r.type },
+        h('td', { class: 'bud-name' }, `${r.code} · ${r.name}`, h('div', { class: 'meta muted' }, `Last year ${amount(r.last_year.reduce((t, v) => t + Number(v), 0))}`)),
+        r.months.map((v, i) => h('td', {}, h('input', { class: 'bud', type: 'number', min: '0', step: '0.01', value: Number(v) ? v : '', placeholder: '0',
+          'aria-label': `${r.name} ${MONTH_SHORT[i]}`, 'data-ly': String(r.last_year[i] || 0), oninput: recalc }))),
+        h('td', { class: 'num bud-total' }),
+        h('td', {}, h('button', { class: 'btn btn-secondary btn-sm', type: 'button', title: 'Spread a yearly amount evenly', onclick: e => spread(e.target.closest('tr')) }, 'Spread')));
+      tbody.append(tr);
+    }
+  }
+  recalc();
+  const copyLastYear = () => {
+    const pct = Number(prompt('Copy last year\'s actual figures into the budget. Change them by what % (e.g. 5 for 5% more, -10 for 10% less)?', '0'));
+    if (!Number.isFinite(pct)) return;
+    tbody.querySelectorAll('.bud').forEach(el => { const v = round2(Number(el.dataset.ly) * (1 + pct / 100)); el.value = v > 0 ? v.toFixed(2) : ''; });
+    recalc();
+  };
+  const save = async () => {
+    const rowsOut = [...tbody.querySelectorAll('tr[data-account]')].map(tr => ({ account_id: Number(tr.dataset.account), months: [...tr.querySelectorAll('.bud')].map(el => el.value || '0') }));
+    try { await rpc('save_budget', { p_year: year, p_rows: rowsOut }); toast(`Budget for ${year} saved`); render(); } catch (err) { toast(err.message, true); }
+  };
+  return layout('finance-budgets',
+    pageHead(`Budget ${year}`, 'Monthly amounts for each income and expense account (AED, excluding VAT).', [
+      h('a', { class: 'btn btn-secondary', href: `#/finance/budgets?year=${year - 1}` }, `← ${year - 1}`),
+      h('a', { class: 'btn btn-secondary', href: `#/finance/budgets?year=${year + 1}` }, `${year + 1} →`),
+      h('button', { class: 'btn btn-secondary', onclick: copyLastYear }, 'Copy last year\'s actuals'),
+      h('a', { class: 'btn btn-secondary', href: `#/finance/reports?report=budget&from=${year}-01-01&to=${year === Number(localToday().slice(0, 4)) ? localToday() : year + '-12-31'}` }, 'Budget vs actual'),
+      h('button', { class: 'btn btn-primary', onclick: save }, 'Save budget'),
+    ]),
+    h('section', { class: 'card' }, h('div', { class: 'table-wrap' }, h('table', { class: 'budget-grid' },
+      h('thead', {}, h('tr', {}, h('th', {}, 'Account'), MONTH_SHORT.map(m => h('th', { class: 'num' }, m)), h('th', { class: 'num' }, 'Year'), h('th', {}, ''))),
+      tbody, footer))));
+}
+
+async function budgetReport(from, to, ledgerLink) {
+  const v = await rpc('budget_vs_actual', { p_from: from, p_to: to });
+  const th = { pct: v.threshold_pct, amount: Number(v.threshold_amount) };
+  const rows = v.rows.map(r => ({ ...r, actual: Number(r.actual), budget: Number(r.budget), last_year: Number(r.last_year) }));
+  const header = ['Account', 'Actual', 'Budget', 'Variance', 'Variance %', 'Last year'];
+  const exportRows = [];
+  let flagged = 0;
+  const body = [];
+  const sum = (st, k) => rows.filter(r => st.includes(r.subtype)).reduce((t, r) => t + r[k], 0);
+  const line = (label, a, b, ly, sign, cls, link) => {
+    const varc = round2(a - b); const p = b ? varc / Math.abs(b) * 100 : null;
+    const big = Math.abs(varc) >= th.amount && (p === null ? a !== 0 : Math.abs(p) >= th.pct);
+    if (big && !cls) flagged++;
+    const tone = big ? (varc * sign >= 0 ? 'flag flag-good' : 'flag flag-bad') : '';
+    body.push(h('tr', { class: cls || '' }, h('td', {}, link || label), h('td', { class: 'num' }, amount(a)), h('td', { class: 'num' }, amount(b)),
+      h('td', { class: `num ${tone}` }, amount(varc)), h('td', { class: `num ${tone}` }, p === null ? '—' : `${p >= 0 ? '+' : ''}${p.toFixed(1)}%`), h('td', { class: 'num' }, amount(ly))));
+    const er = [label, amount(a), amount(b), amount(varc), p === null ? '' : `${p.toFixed(1)}%`, amount(ly)];
+    exportRows.push(cls ? er.map(x => ({ text: x })) : er);
+  };
+  const section = (label, st, sign) => {
+    body.push(h('tr', { class: 'section-row' }, h('td', { colspan: 6 }, label)));
+    exportRows.push([{ text: label }, '', '', '', '', '']);
+    rows.filter(r => st.includes(r.subtype)).forEach(r => line(`${r.code} ${r.name}`, r.actual, r.budget, r.last_year, sign, null, ledgerLink(r, `${r.code} · ${r.name}`)));
+    line(`Total ${label.toLowerCase()}`, sum(st, 'actual'), sum(st, 'budget'), sum(st, 'last_year'), sign, 'total-row');
+  };
+  section('Revenue', ['revenue'], 1);
+  section('Cost of sales', ['cost_of_sales'], -1);
+  line('Gross profit', sum(['revenue'], 'actual') - sum(['cost_of_sales'], 'actual'), sum(['revenue'], 'budget') - sum(['cost_of_sales'], 'budget'),
+    sum(['revenue'], 'last_year') - sum(['cost_of_sales'], 'last_year'), 1, 'grand-row');
+  section('Operating expenses', ['expense'], -1);
+  section('Other income', ['other_income'], 1);
+  const net = k => sum(['revenue', 'other_income'], k) - sum(['cost_of_sales', 'expense'], k);
+  line('Net profit', net('actual'), net('budget'), net('last_year'), 1, 'grand-row');
+  return {
+    title: 'Budget vs actual', subtitle: `${fmtDate(v.from)} – ${fmtDate(v.to)} (whole months)`, header, exportRows, numCols: [1, 2, 3, 5],
+    body: [
+      !v.has_budget && h('p', { class: 'notice' }, 'No budget entered for these months yet. ', h('a', { href: `#/finance/budgets?year=${v.from.slice(0, 4)}` }, 'Enter the budget')),
+      h('div', { class: 'table-wrap' }, h('table', { class: 'report' },
+        h('thead', {}, h('tr', {}, header.map((x, i) => h('th', { class: i ? 'num' : '' }, x)))), h('tbody', {}, body))),
+      h('p', { class: 'hint' }, `Highlighted: variances of at least ${th.pct}% and AED ${amount(th.amount)} (Company settings). Green is better than budget for profit, red is worse. `,
+        flagged ? `${flagged} account${flagged === 1 ? '' : 's'} to explain.` : 'Nothing over the thresholds.')],
+  };
+}
+
+// ---------- ledger checks ----------
+
+async function viewLedgerChecks() {
+  const res = await rpc('ledger_checks');
+  const icon2 = s => h('span', { class: `check-mark check-${s}`, 'aria-label': s }, s === 'ok' ? '✓' : s === 'warning' ? '!' : '✗');
+  const bad = res.checks.filter(c => c.status === 'error').length;
+  const warn = res.checks.filter(c => c.status === 'warning').length;
+  return layout('finance-checks',
+    pageHead('Ledger checks', `Does the ledger agree with the invoices, bills, receipts, cheques, VAT and bank behind it? · ${fmtDate(res.today)}`, [
+      h('button', { class: 'btn btn-secondary', onclick: () => render() }, 'Check again'),
+    ]),
+    h('p', { class: bad ? 'notice notice-bad' : 'notice' }, bad ? `${bad} check${bad === 1 ? '' : 's'} failing: the ledger and the documents disagree. ` : 'Everything agrees. ',
+      warn ? `${warn} to look at.` : ''),
+    h('section', { class: 'card' }, h('ul', { class: 'list checks' }, res.checks.map(c => h('li', {},
+      icon2(c.status),
+      h('div', { class: 'grow' }, h('div', { class: 'body' }, c.link ? h('a', { href: c.link }, c.title) : c.title), h('div', { class: 'meta' }, c.detail)),
+      c.ledger != null && h('div', { class: 'num check-figures' },
+        h('div', {}, `Ledger ${amount(c.ledger)}`),
+        c.expected != null && h('div', { class: 'muted' }, `Expected ${amount(c.expected)}`),
+        c.difference != null && Number(c.difference) !== 0 && h('div', { class: 'text-bad' }, `Difference ${amount(c.difference)}`)))))),
+    h('p', { class: 'hint' }, 'Checks run on everything up to today. A failing check usually means a manual journal on a control account, or a document changed outside the ERP; the audit trail shows who changed what.'));
+}
+
+// ---------- audit trail ----------
+
+const AUDIT_ENTITY = { journals: 'Journal entries', invoices: 'Invoices', payments: 'Payments', bills: 'Bills', supplier_payments: 'Payment vouchers',
+  receipts: 'Receipts', credit_notes: 'Credit notes', petty_cash_expenses: 'Petty cash', accounts: 'Chart of accounts', company_settings: 'Company settings',
+  profiles: 'Users', employees: 'Employee records', payslips: 'Payslips', journal_drafts: 'Journal approvals', close_periods: 'Month-end close', companies: 'Company account' };
+const AUDIT_ACTION = { insert: 'Created', update: 'Changed', delete: 'Deleted' };
+
+async function viewAudit(params) {
+  const [d] = await Promise.all([rpc('list_audit', { p_entity: params.entity || null, p_user: params.user || null, p_from: params.from || null, p_to: params.to || null,
+    p_q: params.q || null, p_page: Number(params.page) || 1 }), loadUsers()]);
+  const setParam = paramSetter('#/finance/audit', params);
+  let timer;
+  const header = ['When', 'Who', 'Action', 'What', 'Reference', 'Details'];
+  const exportRows = d.rows.map(r => [fmtDate(r.at, true), r.user_name || 'System', AUDIT_ACTION[r.action], AUDIT_ENTITY[r.entity] || r.entity, r.reference || '', r.changes || '']);
+  return layout('finance-audit',
+    pageHead('Audit trail', `${d.total} change${d.total === 1 ? '' : 's'} recorded · who created, changed or deleted what`,
+      exportButtons(`Audit-trail-${localToday()}`, 'Audit trail', `${d.total} entries`, header, exportRows, [])),
+    h('section', { class: 'card' },
+      h('div', { class: 'filters' },
+        input('q', params.q, { type: 'search', placeholder: 'Search number or details…', 'aria-label': 'Search', oninput: e => { clearTimeout(timer); timer = setTimeout(() => setParam('q', e.target.value.trim()), 350); } }),
+        select('entity', params.entity, [['', 'Everything'], ...d.entities.map(e => [e, AUDIT_ENTITY[e] || e])], { 'aria-label': 'What', onchange: e => setParam('entity', e.target.value) }),
+        select('user', params.user, [['', 'Anyone'], ...state.users.map(u => [u.id, u.name])], { 'aria-label': 'Who', onchange: e => setParam('user', e.target.value) }),
+        input('from', params.from, { type: 'date', 'aria-label': 'From', onchange: e => setParam('from', e.target.value) }),
+        input('to', params.to, { type: 'date', 'aria-label': 'To', onchange: e => setParam('to', e.target.value) })),
+      d.rows.length ? h('div', { class: 'table-wrap' }, h('table', {},
+        h('thead', {}, h('tr', {}, h('th', {}, 'When'), h('th', {}, 'Who'), h('th', {}, 'What'), h('th', {}, 'Details'))),
+        h('tbody', {}, d.rows.map(r => h('tr', {},
+          h('td', { class: 'nowrap' }, fmtDate(r.at, true)),
+          h('td', {}, r.user_name || h('span', { class: 'muted' }, 'System')),
+          h('td', {}, h('strong', {}, `${AUDIT_ACTION[r.action]} ${(AUDIT_ENTITY[r.entity] || r.entity).toLowerCase()}`), r.reference && h('div', { class: 'meta' }, r.reference)),
+          h('td', { class: 'audit-changes' }, r.changes || '')))))) : h('p', { class: 'empty' }, 'Nothing recorded yet.'),
+      listPager({ total: d.total, page: d.page, pageSize: d.pageSize }, setParam)));
+}
+
+// ---------- journal approvals ----------
+
+async function viewApprovals(params) {
+  const status = params.status ?? 'pending';
+  const rows = await rpc('list_journal_drafts', { p_status: status || null });
+  const act = async (fn, args, msg) => { try { await rpc(fn, args); toast(msg); render(); } catch (err) { toast(err.message, true); } };
+  return layout('finance-approvals',
+    pageHead('Journal approvals', 'Manual journals waiting for a second person (switch this on in Company settings).'),
+    h('div', { class: 'tabs' }, [['pending', 'Waiting'], ['approved', 'Approved'], ['rejected', 'Rejected']].map(([k, label]) =>
+      h('button', { type: 'button', 'aria-pressed': String(status === k), onclick: () => { location.hash = `#/finance/approvals?status=${k}`; } }, label))),
+    rows.length ? rows.map(d => h('section', { class: 'card' },
+      h('div', { class: 'card-head' }, h('h2', {}, d.memo), h('strong', {}, money(d.total))),
+      h('p', { class: 'muted' }, `${fmtDate(d.entry_date)} · prepared by ${d.submitted_by_name || 'someone'} on ${fmtDate(d.submitted_at, true)}`,
+        d.decided_at ? ` · ${d.status} by ${d.decided_by_name} on ${fmtDate(d.decided_at, true)}` : '', d.decision_note ? ` · "${d.decision_note}"` : ''),
+      h('div', { class: 'table-wrap' }, h('table', {},
+        h('thead', {}, h('tr', {}, h('th', {}, 'Account'), h('th', {}, 'Description'), h('th', { class: 'num' }, 'Debit'), h('th', { class: 'num' }, 'Credit'))),
+        h('tbody', {}, (d.lines || []).map(l => h('tr', {}, h('td', {}, `${l.code} · ${l.account}`), h('td', {}, l.description || ''),
+          h('td', { class: 'num' }, amt0(l.debit)), h('td', { class: 'num' }, amt0(l.credit))))))),
+      d.status === 'pending' && h('div', { class: 'btn-row' },
+        d.submitted_by !== state.user.id && h('button', { class: 'btn btn-primary', onclick: () => act('decide_journal_draft', { p_id: d.id, p_approve: true }, 'Approved and posted') }, 'Approve and post'),
+        d.submitted_by !== state.user.id && h('button', { class: 'btn btn-danger', onclick: () => {
+          const note = prompt('Why is it rejected?');
+          if (note) act('decide_journal_draft', { p_id: d.id, p_approve: false, p_note: note }, 'Rejected');
+        } }, 'Reject'),
+        (d.submitted_by === state.user.id || state.user.role === 'admin') && h('button', { class: 'btn btn-secondary', onclick: () => act('withdraw_journal_draft', { p_id: d.id }, 'Withdrawn') }, 'Withdraw'),
+        d.submitted_by === state.user.id && h('span', { class: 'muted' }, 'Someone else approves journals you prepared.')),
+      d.journal_id && h('p', {}, 'Posted as ', h('a', { href: `#/finance/journals/${d.journal_id}` }, d.journal_number)))) : h('p', { class: 'empty' }, 'Nothing here.'));
+}
+
+// ---------- month-end close ----------
+
+const CLOSE_STATUS = { not_started: 'Not started', in_progress: 'In progress', blocked: 'Blocked', complete: 'Complete', not_needed: 'Not needed' };
+const CLOSE_LINKS = { recurring_journals: '#/finance/recurring-journals', schedules: '#/finance/schedules', recurring_invoices: '#/finance/recurring',
+  payroll: '#/hr/payslips', bank: '#/finance/reconcile', drafts: '#/finance/bills?status=draft', ledger: '#/finance/checks', trial_balance: '#/finance/reports?report=tb',
+  vat: '#/finance/vat', locked: '#/finance/accounts' };
+const CLOSE_TITLE_LINKS = [[/petty cash/i, '#/finance/petty-cash'], [/overdue receivables/i, '#/finance/reports?report=ar'], [/budget and last month/i, '#/finance/reports?report=budget'],
+  [/profit and loss/i, '#/finance/reports?report=pl'], [/received and paid/i, '#/finance/receipts']];
+
+function closeTaskDialog(t, period) {
+  const status = select('status', t.status, Object.entries(CLOSE_STATUS));
+  const blocker = field('What is blocking it', input('blocker', t.blocker, { maxlength: 500 }));
+  const sync = () => { blocker.hidden = status.value !== 'blocked'; };
+  status.addEventListener('change', sync);
+  const dlg = openDialog(t.title, handleForm(h('form', { class: 'form' },
+    h('div', { class: 'form-grid' },
+      field('Status', status),
+      field('Owner', select('owner_id', t.owner_id || '', [['', 'No one'], ...state.users.filter(u => u.active && u.role !== 'employee').map(u => [u.id, u.name])]))),
+    blocker,
+    field('Notes', textarea('notes', t.notes, { rows: 2, maxlength: 1000 })),
+    h('div', { class: 'btn-row' },
+      h('button', { class: 'btn btn-primary', type: 'submit' }, 'Save'),
+      h('button', { class: 'btn btn-secondary', type: 'button', onclick: () => dlg.close() }, 'Cancel'))),
+  async data => {
+    await rpc('update_close_task', { p_id: t.id, p_data: data });
+    dlg.close();
+    toast('Saved');
+    render();
+  }));
+  sync();
+  return period;
+}
+
+async function viewClose(params) {
+  const lastMonth = addMonthsIso(`${localToday().slice(0, 7)}-01`, -1);
+  const period = params.period ? `${params.period.slice(0, 7)}-01` : lastMonth;
+  const [c] = await Promise.all([rpc('open_close', { p_period: period }), loadUsers()]);
+  const closed = c.period.status === 'closed';
+  const done = c.tasks.filter(t => ['complete', 'not_needed'].includes(t.status)).length;
+  const monthName = new Date(period + 'T00:00:00').toLocaleString('en-GB', { month: 'long', year: 'numeric' });
+  const quick = async (t, status) => {
+    try { await rpc('update_close_task', { p_id: t.id, p_data: { status, owner_id: t.owner_id, notes: t.notes } }); render(); } catch (err) { toast(err.message, true); }
+  };
+  const days = [...new Set(c.tasks.map(t => t.day))];
+  const linkFor = t => CLOSE_LINKS[t.check_key] || (CLOSE_TITLE_LINKS.find(([re]) => re.test(t.title)) || [])[1];
+  return layout('finance-close',
+    pageHead(`Month-end close: ${monthName}`, closed ? `Closed by ${c.period.closed_by_name} on ${fmtDate(c.period.closed_at, true)}` : `${done} of ${c.tasks.length} done · books locked up to ${c.books_locked_until ? fmtDate(c.books_locked_until) : 'nothing yet'}`, [
+      input('period', period.slice(0, 7), { type: 'month', 'aria-label': 'Month', max: localToday().slice(0, 7), onchange: e => { location.hash = `#/finance/close?period=${e.target.value}`; } }),
+      !closed && state.user.role === 'admin' && h('button', { class: 'btn btn-primary', disabled: done < c.tasks.length - 1, onclick: async () => {
+        if (!confirmAction(`Finish the ${monthName} close and lock the books up to ${fmtDate(c.period_end)}? Nothing dated on or before then can be posted afterwards.`)) return;
+        try { await rpc('finish_close', { p_period: period }); toast(`${monthName} closed`); render(); } catch (err) { toast(err.message, true); }
+      } }, 'Finish close and lock the books'),
+      closed && state.user.role === 'admin' && h('button', { class: 'btn btn-secondary', onclick: async () => {
+        try { await rpc('finish_close', { p_period: period, p_reopen: true }); toast('Reopened (the books stay locked until you change the lock date)'); render(); } catch (err) { toast(err.message, true); }
+      } }, 'Reopen'),
+    ]),
+    h('div', { class: 'progress', role: 'progressbar', 'aria-valuenow': String(done), 'aria-valuemax': String(c.tasks.length) },
+      h('span', { class: 'progress-fill', style: `width:${Math.round(done / c.tasks.length * 100)}%` })),
+    !closed && state.user.role !== 'admin' && h('p', { class: 'muted' }, 'An administrator finishes the close and locks the books once every task is done.'),
+    days.map(day => h('section', { class: 'card' },
+      h('h2', {}, day === 'T+1' ? 'Day 1 after month end' : `Day ${day.slice(2)}`),
+      h('ul', { class: 'list close-list' }, c.tasks.filter(t => t.day === day).map(t => {
+        const auto = t.check;
+        return h('li', { class: ['complete', 'not_needed'].includes(t.status) ? 'done' : '' },
+          h('button', { class: `close-tick${['complete', 'not_needed'].includes(t.status) ? ' ticked' : ''}`, disabled: closed, 'aria-label': `Mark "${t.title}" complete`,
+            onclick: () => quick(t, ['complete', 'not_needed'].includes(t.status) ? 'in_progress' : 'complete') }, '✓'),
+          h('div', { class: 'grow' },
+            h('div', { class: 'body' }, linkFor(t) ? h('a', { href: linkFor(t) }, t.title) : t.title),
+            h('div', { class: 'meta' },
+              auto && h('span', { class: `badge ${auto.status === 'ok' ? 'inv-paid' : auto.status === 'not_needed' ? 'badge-plain' : 'badge-overdue'}` }, `Auto check: ${auto.detail}`),
+              t.owner_name && ` · ${t.owner_name}`, t.status === 'blocked' && [' · ', h('span', { class: 'text-bad' }, `Blocked: ${t.blocker}`)],
+              t.notes && ` · ${t.notes}`, t.completed_by_name && ['complete', 'not_needed'].includes(t.status) && ` · done by ${t.completed_by_name}`)),
+          h('div', { class: 'badge-stack' }, h('span', { class: `badge close-${t.status}` }, CLOSE_STATUS[t.status]),
+            !closed && h('button', { class: 'btn btn-secondary btn-sm', onclick: () => closeTaskDialog(t, period) }, 'Update')));
+      })))),
+    c.history.length > 1 && h('section', { class: 'card' }, h('h2', {}, 'Recent months'),
+      h('ul', { class: 'list' }, c.history.map(x => h('li', {},
+        h('div', { class: 'grow' }, h('a', { class: 'row-link', href: `#/finance/close?period=${x.period.slice(0, 7)}` },
+          new Date(x.period + 'T00:00:00').toLocaleString('en-GB', { month: 'long', year: 'numeric' })), h('div', { class: 'meta' }, `${x.done} of ${x.total} done`)),
+        h('span', { class: `badge ${x.status === 'closed' ? 'inv-paid' : 'inv-sent'}` }, x.status === 'closed' ? `Closed ${fmtDate(x.closed_at)}` : 'Open'))))));
+}
+
 // ---------- users (admin) ----------
 
 function userDialog(u, refresh) {
@@ -6652,6 +7062,11 @@ async function render() {
       else if (path === '/finance/supplier-payments/new') view = await viewSupplierPaymentNew(params);
       else if ((m = path.match(/^\/finance\/supplier-payments\/(\d+)$/))) view = await viewSupplierPayment(Number(m[1]));
       else if (path === '/finance/vat') view = await viewVat(params);
+      else if (path === '/finance/close') view = await viewClose(params);
+      else if (path === '/finance/budgets') view = await viewBudgets(params);
+      else if (path === '/finance/checks') view = await viewLedgerChecks();
+      else if (path === '/finance/audit') view = await viewAudit(params);
+      else if (path === '/finance/approvals') view = await viewApprovals(params);
       else if (path === '/crm') view = await viewCrmDashboard();
       else if (path === '/crm/leads') view = await viewLeads(params);
       else if (path === '/crm/contacts') view = await viewContactsDirectory(params);

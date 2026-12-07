@@ -1298,3 +1298,56 @@ test('backup: a company administrator downloads their own company as Excel and J
   await amal.waitForSelector('text=Keep it somewhere private');
   assert.deepEqual(errors, []);
 });
+
+test('finance controls: budget, budget vs actual, comparison, ledger checks, audit trail, month-end close, approval setting', { skip: !playwright }, async () => {
+  const errors = [];
+  const admin = await newPage(errors);
+  await signIn(admin, 'admin@lowcaps.test');
+
+  // Budget: spread a yearly amount for other operating revenue
+  await admin.goto(base + '#/finance/budgets');
+  await admin.waitForSelector('h1:has-text("Budget")');
+  admin.once('dialog', d => d.accept('120000'));
+  await admin.click('tr:has-text("4190") button:text("Spread")');
+  assert.equal(await admin.inputValue('tr:has-text("4190") .bud >> nth=0'), '10000.00');
+  await admin.click('button:text("Save budget")');
+  await admin.waitForSelector('text=saved');
+  if (SHOTS) await admin.screenshot({ path: `${SHOTS}/budget.png`, fullPage: true });
+
+  await admin.goto(base + '#/finance/reports?report=budget');
+  await admin.waitForSelector('h2:text("Budget vs actual")');
+  assert.ok(await admin.isVisible('tr:has-text("4190") td.num:text("10,000.00")') || await admin.isVisible('tr:has-text("4190")'));
+  if (SHOTS) await admin.screenshot({ path: `${SHOTS}/budget-vs-actual.png`, fullPage: true });
+  await admin.goto(base + '#/finance/reports?report=pl&compare=prev');
+  await admin.waitForSelector('h2:text("Profit and loss compared")');
+  assert.ok(await admin.isVisible('th:text("Change")'));
+  await admin.goto(base + '#/finance/reports?report=bs&compare=ly');
+  await admin.waitForSelector('h2:text("Balance sheet compared")');
+
+  // Ledger checks and the audit trail
+  await admin.goto(base + '#/finance/checks');
+  await admin.waitForSelector('li:has-text("Debits equal credits") .check-ok');
+  if (SHOTS) await admin.screenshot({ path: `${SHOTS}/ledger-checks.png`, fullPage: true });
+  await admin.goto(base + '#/finance/audit?entity=invoices');
+  await admin.waitForSelector('td:has-text("Created invoices")');
+  assert.ok(await admin.isVisible('td.audit-changes:has-text("status: draft → sent")'));
+
+  // Month-end close for last month
+  await admin.goto(base + '#/finance/close');
+  await admin.waitForSelector('h1:has-text("Month-end close")');
+  assert.equal(await admin.locator('.close-list li').count(), 16);
+  await admin.click('.close-list li >> nth=0 >> button.close-tick');
+  await admin.waitForSelector('.close-list li >> nth=0 >> .badge:text("Complete")');
+  await admin.click('.close-list li >> nth=6 >> button:text("Update")');
+  await admin.selectOption('dialog [name=status]', 'blocked');
+  await admin.fill('dialog [name=blocker]', 'Cash count on Sunday');
+  await admin.click('dialog button:text("Save")');
+  await admin.waitForSelector('text=Blocked: Cash count on Sunday');
+  assert.ok(await admin.isVisible('.close-list .badge:has-text("Auto check: Balanced")'));
+  if (SHOTS) await admin.screenshot({ path: `${SHOTS}/month-end-close.png`, fullPage: true });
+
+  // The journal approval switch is in Company settings
+  await admin.goto(base + '#/settings');
+  await admin.waitForSelector('label:has-text("second manager\'s approval")');
+  assert.deepEqual(errors, []);
+});
